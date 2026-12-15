@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ClerkLoaded,
   ClerkLoading,
@@ -46,16 +46,26 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
   const [profileError, setProfileError] = useState<string | null>(null);
   const [measurements, setMeasurements] = useState<MeasurementRecord[]>([]);
   const [loadingMeasurements, setLoadingMeasurements] = useState(false);
+  const getTokenRef = useRef(getToken);
+  const setLanguageRef = useRef(setLanguage);
+
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
+
+  useEffect(() => {
+    setLanguageRef.current = setLanguage;
+  }, [setLanguage]);
 
   const loadWorkspace = useCallback(async () => {
     setProfileError(null);
     try {
-      const me = await pulsoApi.getMe(getToken);
+      const me = await pulsoApi.getMe(() => getTokenRef.current());
       setProfile(me);
       if (me) {
-        setLanguage(me.preferred_language);
+        setLanguageRef.current(me.preferred_language);
         setLoadingMeasurements(true);
-        const rows = await pulsoApi.listMeasurements(getToken, { limit: 400 });
+        const rows = await pulsoApi.listMeasurements(() => getTokenRef.current(), { limit: 400 });
         setMeasurements(rows);
       }
     } catch (err) {
@@ -64,7 +74,7 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
       setProfileLoaded(true);
       setLoadingMeasurements(false);
     }
-  }, [getToken, setLanguage]);
+  }, []);
 
   useEffect(() => {
     void loadWorkspace();

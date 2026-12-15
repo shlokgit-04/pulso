@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { LanguageCode } from '../types/pulso';
 import {
   SUPPORTED_LANGUAGES,
@@ -47,15 +47,18 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     }
   }, [language, meta.dir]);
 
-  const setLanguage = (lang: LanguageCode) => {
+  const setLanguage = useCallback((lang: LanguageCode) => {
     if (lang in translations) {
       setLanguageState(lang);
     }
-  };
+  }, []);
 
-  const t = (key: keyof TranslationDict, params?: Record<string, string | number>): string => {
-    return formatTranslation(dict, key, params);
-  };
+  const t = useCallback(
+    (key: keyof TranslationDict, params?: Record<string, string | number>): string => {
+      return formatTranslation(dict, key, params);
+    },
+    [dict],
+  );
 
   return (
     <I18nContext.Provider value={{ language, dir: meta.dir, dict, setLanguage, t }}>
