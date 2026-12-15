@@ -24,7 +24,7 @@ export function PulseWaveformCanvas({
     const draw = () => {
       const rect = container.getBoundingClientRect();
       const width = Math.max(240, Math.floor(rect.width));
-      const height = 180;
+      const height = Math.max(120, Math.floor(canvas.getBoundingClientRect().height || 160));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
       if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
@@ -136,7 +136,7 @@ export function PulseWaveformCanvas({
         ref={canvasRef}
         role="img"
         aria-label={ariaLabel}
-        className="block h-[180px] w-full"
+        className="block h-[136px] w-full sm:h-[180px]"
       />
       <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/70 px-3 py-1.5 font-mono-telemetry text-[11px] text-slate-500">
         <span>-8s</span>

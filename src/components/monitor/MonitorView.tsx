@@ -103,6 +103,7 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
   const elapsedRef = useRef(0);
   const torchUsedRef = useRef(false);
   const isMeasuringRef = useRef(false);
+  const completedReportRef = useRef<HTMLElement | null>(null);
   const stopHandlerRef = useRef<(reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => Promise<void>>(async () => {});
 
   const stopTimers = useCallback(() => {
@@ -224,6 +225,12 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
       playPulseBeep();
     }
   }, [audioEnabled, isMeasuring, metrics.lastBeatTimeMs]);
+
+  useEffect(() => {
+    if (completedScan && completedReportRef.current) {
+      completedReportRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [completedScan]);
 
   const handleModeChange = (nextMode: MeasurementMode) => {
     if (isMeasuring) return;
@@ -348,14 +355,158 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
     metrics.state === 'low_light';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 lg:space-y-6">
+      {/* Sticky Mobile Live Vitals & Camera/Flashlight Control HUD (zero scroll on phone) */}
+      <div className="no-print sticky top-[61px] z-[10] -mx-4 border-b border-red-200 bg-white/95 px-4 py-3 shadow-xs backdrop-blur-xs lg:hidden">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-1.5">
+              <span
+                data-testid="mobile-live-bpm-value"
+                className={`font-mono-telemetry text-3xl font-semibold tracking-tight ${
+                  metrics.bpm !== null ? 'text-red-600' : 'text-slate-300'
+                }`}
+              >
+                {metrics.bpm !== null ? metrics.bpm.toFixed(0) : '---'}
+              </span>
+              <span className="text-xs font-medium text-slate-500">{t('unitBpm')}</span>
+              {isMeasuring && (
+                <span className="ml-1 font-mono-telemetry text-[11px] text-slate-500">
+                  {formatDuration(elapsedSec)}
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2 text-[11px]">
+              <span
+                className={`inline-flex items-center gap-1 font-medium ${
+                  isHealthyLock
+                    ? 'text-emerald-700'
+                    : isWarningState
+                      ? 'text-amber-700'
+                      : isMeasuring
+                        ? 'text-red-700'
+                        : 'text-slate-500'
+                }`}
+              >
+                <span
+                  className={`size-1.5 rounded-full ${
+                    isHealthyLock
+                      ? 'bg-emerald-600'
+                      : isWarningState
+                        ? 'bg-amber-600'
+                        : isMeasuring
+                          ? 'bg-red-600'
+                          : 'bg-slate-400'
+                  }`}
+                />
+                <span className="truncate">{statusLabelMap[metrics.state]}</span>
+              </span>
+              <span className="font-mono-telemetry text-slate-400">•</span>
+              <span className="font-mono-telemetry text-slate-600">{metrics.signalQuality}%</span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {isMeasuring && mode === 'fingertip' && cameraInfo.torchSupported && (
+              <button
+                type="button"
+                aria-label={cameraInfo.torchActive ? t('torchOn') : t('torchOff')}
+                onClick={handleToggleTorchLive}
+                className={`flex size-11 items-center justify-center rounded-[10px] border transition-colors ${
+                  cameraInfo.torchActive
+                    ? 'border-red-600 bg-red-50 text-red-700'
+                    : 'border-slate-200 bg-white text-slate-600'
+                }`}
+              >
+                <Flashlight className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+
+            {!isMeasuring ? (
+              <button
+                type="button"
+                data-testid="mobile-start-btn"
+                onClick={handleStart}
+                className="flex min-h-11 items-center gap-1.5 rounded-[10px] bg-red-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-red-700"
+              >
+                <Play className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {mode === 'fingertip' ? t('mobileStartShort') : t('mobileStartFaceShort')}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="mobile-stop-btn"
+                onClick={() => void stopCameraAndFinalize('manual')}
+                className="flex min-h-11 items-center gap-1.5 rounded-[10px] bg-slate-900 px-3.5 text-xs font-medium text-white transition-colors hover:bg-slate-800"
+              >
+                <Square className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t('mobileStopShort')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Mobile Quick Mode Switcher + Thermal Alert */}
+        {!isMeasuring ? (
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <div className="grid flex-1 grid-cols-2 gap-1 rounded-lg bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => handleModeChange('fingertip')}
+                className={`min-h-8 rounded-md px-2 text-[11px] font-medium transition-colors ${
+                  mode === 'fingertip' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                {t('modeFingertip')}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeChange('face')}
+                className={`min-h-8 rounded-md px-2 text-[11px] font-medium transition-colors ${
+                  mode === 'face' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                {t('modeFace')}
+              </button>
+            </div>
+            {mode === 'fingertip' && (
+              <label className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={torchWithCamera}
+                  onChange={(e) => setTorchWithCamera(e.target.checked)}
+                  className="size-3.5 accent-red-600"
+                />
+                <Flashlight className="size-3.5 text-red-600" strokeWidth={1.5} aria-hidden="true" />
+                <span>Flash</span>
+              </label>
+            )}
+          </div>
+        ) : (
+          cameraInfo.torchActive && (
+            <button
+              type="button"
+              onClick={() => void stopCameraAndFinalize('manual')}
+              className="mt-2 flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-medium text-amber-900"
+            >
+              <Flame className="size-3.5 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
+              <span>
+                {t('tooWarmStop')} ({torchRemainingSec}s)
+              </span>
+            </button>
+          )
+        )}
+      </div>
+
       {/* Top Grid: Live BPM + Waveform on Left, Camera & Controls on Right */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Column: Telemetry + Graphs */}
-        <div className="space-y-6 lg:col-span-8">
-          {/* Primary Heart Rate & Vital Signs Card */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-5">
+        <div className="flex flex-col gap-6 lg:col-span-8">
+          {/* Primary Heart Rate & Live Pulse Waveform Card */}
+          <section className="order-1 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+            <div className="hidden flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-5 lg:flex">
               <div className="flex items-center gap-4">
                 <div
                   className={`flex size-14 items-center justify-center rounded-2xl border ${
@@ -429,15 +580,35 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
             {metrics.warningKey && (
               <div
                 role="status"
-                className="mt-4 flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-900"
+                className="mb-3 flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 sm:text-sm lg:mt-4"
               >
                 <AlertTriangle className="size-4 shrink-0 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
                 <span>{t(metrics.warningKey as keyof TranslationDict)}</span>
               </div>
             )}
 
-            {/* Extended Metrics Grid */}
-            <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {/* Live Pulse Waveform */}
+            <div className="lg:mt-5">
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  {t('panelPulseWaveform')}
+                </h2>
+                <span className="font-mono-telemetry text-xs text-slate-500">
+                  {metrics.fps > 0 ? `${metrics.fps.toFixed(1)} FPS` : '--- FPS'}
+                </span>
+              </div>
+              <PulseWaveformCanvas
+                samples={metrics.filteredWaveform}
+                isActive={isMeasuring}
+                waitingLabel={isMeasuring ? t('statusCalibrating') : t('statusStandby')}
+                ariaLabel={`${t('panelPulseWaveform')}: ${metrics.bpm ?? '---'} ${t('unitBpm')}`}
+              />
+            </div>
+          </section>
+
+          {/* Extended Metrics Grid (Placed after both live charts on mobile so charts stay visible at top) */}
+          <section className="order-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 lg:order-2">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:gap-3">
               <MetricTile
                 label={t('metricHrvRmssd')}
                 value={metrics.hrvRmssd !== null ? `${metrics.hrvRmssd}` : '---'}
@@ -469,35 +640,17 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
                 unit={t('unitPct')}
               />
             </div>
-
-            {/* Live Pulse Waveform */}
-            <div className="mt-6">
-              <div className="mb-2 flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  {t('panelPulseWaveform')}
-                </h2>
-                <span className="font-mono-telemetry text-xs text-slate-500">
-                  {metrics.fps > 0 ? `${metrics.fps.toFixed(1)} FPS` : '--- FPS'}
-                </span>
-              </div>
-              <PulseWaveformCanvas
-                samples={metrics.filteredWaveform}
-                isActive={isMeasuring}
-                waitingLabel={isMeasuring ? t('statusCalibrating') : t('statusStandby')}
-                ariaLabel={`${t('panelPulseWaveform')}: ${metrics.bpm ?? '---'} ${t('unitBpm')}`}
-              />
-            </div>
           </section>
 
-          {/* Live Heart Rate Trend & Raw RGB Row */}
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          {/* Live Heart Rate Trend & Raw RGB Row (Immediately below Pulse Waveform on mobile!) */}
+          <div className="order-2 grid grid-cols-1 gap-5 xl:grid-cols-2 lg:order-3 lg:gap-6">
+            <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
               <h2 className="mb-3 text-sm font-semibold text-slate-900">{t('panelHrTrend')}</h2>
               <HeartRateTrendChart
                 points={liveTrendPoints}
                 emptyText={t('statusCalibrating')}
                 unitLabel={t('unitBpm')}
-                height={180}
+                height={155}
               />
             </section>
 
@@ -765,6 +918,7 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
       {/* Completed Scan Report Card with Suggestions, Print, PDF, and CSV Download */}
       {(completedScan || savingScan) && (
         <section
+          ref={completedReportRef}
           data-testid="completed-scan-report"
           className="print-surface rounded-2xl border border-red-200 bg-white p-6 shadow-sm"
         >

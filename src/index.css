@@ -52,6 +52,27 @@
   }
 }
 
+@keyframes pulso-beat-ring {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.75;
+  }
+  65% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.pulso-beat-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pulso-beat-ring 1.2s ease-out infinite;
+}
+
 /* Clinical Print Stylesheet */
 @media print {
   @page {
