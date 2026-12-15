@@ -1,0 +1,71 @@
+:root {
+  /* Primitive Palette */
+  --palette-white: #ffffff;
+  --palette-snow: #fffbfb;
+  --palette-slate-50: #f9fafb;
+  --palette-slate-100: #f3f4f6;
+  --palette-slate-200: #e5e7eb;
+  --palette-slate-300: #d1d5db;
+  --palette-slate-500: #6b7280;
+  --palette-slate-600: #4b5563;
+  --palette-slate-700: #374151;
+  --palette-slate-900: #111827;
+
+  --palette-red-50: #fef2f2;
+  --palette-red-100: #fee2e2;
+  --palette-red-200: #fecaca;
+  --palette-red-500: #ef4444;
+  --palette-red-600: #dc2626;
+  --palette-red-700: #b91c1c;
+  --palette-red-800: #991b1b;
+
+  --palette-emerald-50: #f0fdf4;
+  --palette-emerald-700: #15803d;
+  --palette-amber-50: #fffbeb;
+  --palette-amber-700: #b45309;
+
+  /* Semantic Tokens */
+  --color-canvas: var(--palette-slate-50);
+  --color-surface: var(--palette-white);
+  --color-surface-subtle: var(--palette-snow);
+  --color-surface-accent: var(--palette-red-50);
+  --color-border: var(--palette-slate-200);
+  --color-border-accent: var(--palette-red-200);
+
+  --color-text-primary: var(--palette-slate-900);
+  --color-text-secondary: var(--palette-slate-600);
+  --color-text-muted: var(--palette-slate-500);
+
+  --color-primary: var(--palette-red-600);
+  --color-primary-hover: var(--palette-red-700);
+  --color-primary-active: var(--palette-red-800);
+  --color-primary-soft: var(--palette-red-100);
+  --color-on-primary: var(--palette-white);
+
+  --color-status-good: var(--palette-emerald-700);
+  --color-status-good-bg: var(--palette-emerald-50);
+  --color-status-warn: var(--palette-amber-700);
+  --color-status-warn-bg: var(--palette-amber-50);
+  --color-status-alert: var(--palette-red-700);
+  --color-status-alert-bg: var(--palette-red-50);
+
+  /* Typography */
+  --font-sans: 'Figtree', 'Noto Sans Devanagari', 'Noto Sans Arabic', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii (Nested) */
+  --radius-control: 10px;
+  --radius-card: 16px;
+  --radius-panel: 20px;
+
+  /* Shadows */
+  --shadow-card: 0 1px 2px rgba(17, 24, 39, 0.05);
+  --shadow-elevated: 0 6px 20px rgba(17, 24, 39, 0.07);
+
+  /* Fixed Z-Index Scale */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-header: 20;
+  --z-modal: 40;
+  --z-toast: 50;
+}

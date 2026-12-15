@@ -1,0 +1,961 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  Download,
+  FileText,
+  Flame,
+  Flashlight,
+  HeartPulse,
+  Play,
+  Printer,
+  RotateCcw,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { useI18n } from '../../i18n/I18nContext';
+import type { TranslationDict } from '../../i18n/translations';
+import { generateMeasurementSuggestions } from '../../lib/health/insights';
+import { CameraPpgController, type CameraCapabilitiesInfo } from '../../lib/ppg/cameraController';
+import { playPulseBeep } from '../../lib/ppg/pulseAudio';
+import { PpgAnalyzer } from '../../lib/ppg/signalProcessor';
+import { DEFAULT_TORCH_LIMIT_SECONDS, TorchSafetyCoordinator } from '../../lib/ppg/torchSafety';
+import {
+  buildDiagnosticsCsv,
+  buildSessionSummaryCsv,
+  downloadSessionPdf,
+  triggerTextDownload,
+} from '../../lib/reports/exportReports';
+import type {
+  MeasurementMode,
+  MeasurementRecord,
+  PpgLiveMetrics,
+  SignalQualityState,
+  UserProfile,
+} from '../../types/pulso';
+import type { SaveMeasurementInput } from '../../lib/api/pulsoApi';
+import { HeartRateTrendChart } from '../charts/HeartRateTrendChart';
+import { PulseWaveformCanvas } from '../charts/PulseWaveformCanvas';
+import { RgbChannelsChart } from '../charts/RgbChannelsChart';
+
+interface MonitorViewProps {
+  profile: UserProfile;
+  onSaveMeasurement: (input: SaveMeasurementInput) => Promise<MeasurementRecord>;
+}
+
+const INITIAL_METRICS: PpgLiveMetrics = {
+  state: 'standby',
+  bpm: null,
+  confidencePct: 0,
+  signalQuality: 0,
+  hrvRmssd: null,
+  hrvSdnn: null,
+  respiratoryRate: null,
+  perfusionIndex: null,
+  stressIndex: null,
+  rhythmRegularity: null,
+  detectedPulses: 0,
+  dominantChannel: null,
+  fps: 0,
+  filteredWaveform: [],
+  rawRgbHistory: [],
+  bpmSeries: [],
+  lastBeatTimeMs: null,
+  warningKey: null,
+};
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
+  const { t } = useI18n();
+  const [mode, setMode] = useState<MeasurementMode>('fingertip');
+  const [torchWithCamera, setTorchWithCamera] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [recordDiagnostics, setRecordDiagnostics] = useState(false);
+  const [isMeasuring, setIsMeasuring] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [torchRemainingSec, setTorchRemainingSec] = useState(DEFAULT_TORCH_LIMIT_SECONDS);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [savingScan, setSavingScan] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [metrics, setMetrics] = useState<PpgLiveMetrics>(INITIAL_METRICS);
+  const [cameraInfo, setCameraInfo] = useState<CameraCapabilitiesInfo>({
+    torchSupported: false,
+    torchActive: false,
+    exposureInfo: '---',
+  });
+  const [completedScan, setCompletedScan] = useState<MeasurementRecord | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const analyzerRef = useRef<PpgAnalyzer>(new PpgAnalyzer('fingertip'));
+  const cameraRef = useRef<CameraPpgController | null>(null);
+  const torchCoordRef = useRef<TorchSafetyCoordinator | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const lastBeepedBeatRef = useRef<number | null>(null);
+  const elapsedRef = useRef(0);
+  const torchUsedRef = useRef(false);
+  const isMeasuringRef = useRef(false);
+  const stopHandlerRef = useRef<(reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => Promise<void>>(async () => {});
+
+  const stopTimers = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const stopCameraAndFinalize = useCallback(
+    async (reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => {
+      stopTimers();
+      cameraRef.current?.stop();
+      torchCoordRef.current?.releaseTorchSession();
+      setIsMeasuring(false);
+      setCameraInfo((prev) => ({ ...prev, torchActive: false }));
+
+      if (reason === 'unmount') return;
+
+      const summary = analyzerRef.current.getFinalSummary();
+      if (summary && elapsedRef.current >= 5) {
+        const suggestions = generateMeasurementSuggestions(
+          {
+            bpm: summary.bpm,
+            hrvRmssd: summary.hrvRmssd,
+            respiratoryRate: summary.respiratoryRate,
+            perfusionIndex: summary.perfusionIndex,
+            stressIndex: summary.stressIndex,
+            signalQuality: summary.signalQuality,
+            rhythmRegularity: summary.rhythmRegularity,
+          },
+          profile,
+        );
+
+        const payload: SaveMeasurementInput = {
+          mode,
+          bpm: summary.bpm,
+          hrv_rmssd: summary.hrvRmssd,
+          hrv_sdnn: summary.hrvSdnn,
+          respiratory_rate: summary.respiratoryRate,
+          perfusion_index: summary.perfusionIndex,
+          stress_index: summary.stressIndex,
+          signal_quality: summary.signalQuality,
+          rhythm_regularity: summary.rhythmRegularity,
+          duration_seconds: Math.max(1, elapsedRef.current),
+          detected_pulses: summary.detectedPulses,
+          torch_used: torchUsedRef.current,
+          avg_fps: summary.avgFps,
+          dominant_channel: summary.dominantChannel,
+          bpm_series: summary.bpmSeries,
+          waveform_snapshot: summary.waveformSnapshot,
+          suggestions,
+          measured_at: new Date().toISOString(),
+        };
+
+        setSavingScan(true);
+        try {
+          const saved = await onSaveMeasurement(payload);
+          setCompletedScan(saved);
+          setSaveNotice(
+            reason === 'thermal_limit'
+              ? 'Flashlight reached 25s thermal limit and saved your scan.'
+              : null,
+          );
+        } catch {
+          // Display local report even if cloud save fails transiently
+          setCompletedScan({
+            id: crypto.randomUUID(),
+            user_id: profile.user_id,
+            measured_at: payload.measured_at ?? new Date().toISOString(),
+            ...payload,
+          });
+          setSaveNotice('Report ready locally (cloud sync retry unavailable right now).');
+        } finally {
+          setSavingScan(false);
+        }
+      }
+    },
+    [mode, onSaveMeasurement, profile, stopTimers],
+  );
+
+  useEffect(() => {
+    isMeasuringRef.current = isMeasuring;
+  }, [isMeasuring]);
+
+  useEffect(() => {
+    stopHandlerRef.current = stopCameraAndFinalize;
+  }, [stopCameraAndFinalize]);
+
+  useEffect(() => {
+    cameraRef.current = new CameraPpgController();
+    torchCoordRef.current = new TorchSafetyCoordinator(() => {
+      void stopHandlerRef.current('remote_claim');
+    });
+
+    const handleVisibility = () => {
+      if (document.hidden && isMeasuringRef.current) {
+        void stopHandlerRef.current('manual');
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      stopTimers();
+      cameraRef.current?.stop();
+      torchCoordRef.current?.dispose();
+    };
+  }, [stopTimers]);
+
+  useEffect(() => {
+    if (
+      audioEnabled &&
+      isMeasuring &&
+      metrics.lastBeatTimeMs !== null &&
+      metrics.lastBeatTimeMs !== lastBeepedBeatRef.current
+    ) {
+      lastBeepedBeatRef.current = metrics.lastBeatTimeMs;
+      playPulseBeep();
+    }
+  }, [audioEnabled, isMeasuring, metrics.lastBeatTimeMs]);
+
+  const handleModeChange = (nextMode: MeasurementMode) => {
+    if (isMeasuring) return;
+    setMode(nextMode);
+    analyzerRef.current.setMode(nextMode);
+    setMetrics(INITIAL_METRICS);
+  };
+
+  const handleStart = async () => {
+    if (!videoRef.current || !cameraRef.current) return;
+    setCameraError(null);
+    setSaveNotice(null);
+    setCompletedScan(null);
+    analyzerRef.current.setMode(mode);
+    analyzerRef.current.reset();
+    lastBeepedBeatRef.current = null;
+    elapsedRef.current = 0;
+    torchUsedRef.current = mode === 'fingertip' && torchWithCamera;
+    setElapsedSec(0);
+    setTorchRemainingSec(DEFAULT_TORCH_LIMIT_SECONDS);
+    setMetrics({ ...INITIAL_METRICS, state: 'calibrating' });
+
+    if (mode === 'fingertip' && torchWithCamera) {
+      torchCoordRef.current?.claimTorchSession();
+    }
+
+    try {
+      const capInfo = await cameraRef.current.start({
+        mode,
+        videoEl: videoRef.current,
+        enableTorchWithCamera: mode === 'fingertip' && torchWithCamera,
+        onCapabilitiesChange: (info) => {
+          setCameraInfo(info);
+          if (info.torchActive) torchUsedRef.current = true;
+        },
+        onSample: (sample) => {
+          const next = analyzerRef.current.pushSample(sample);
+          setMetrics(next);
+        },
+        onError: (msg) => setCameraError(msg),
+      });
+
+      setCameraInfo(capInfo);
+      setIsMeasuring(true);
+
+      const startedAt = Date.now();
+      timerRef.current = window.setInterval(() => {
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        elapsedRef.current = sec;
+        setElapsedSec(sec);
+        if (mode === 'fingertip' && capInfo.torchActive) {
+          const rem = Math.max(0, DEFAULT_TORCH_LIMIT_SECONDS - sec);
+          setTorchRemainingSec(rem);
+          if (rem === 0) {
+            void stopCameraAndFinalize('thermal_limit');
+          }
+        }
+      }, 250);
+    } catch (err) {
+      setIsMeasuring(false);
+      setCameraError(err instanceof Error ? err.message : 'Unable to start camera');
+    }
+  };
+
+  const handleToggleTorchLive = async () => {
+    if (!cameraRef.current || !isMeasuring || mode !== 'fingertip') return;
+    const nextState = await cameraRef.current.setTorch(!cameraInfo.torchActive);
+    if (nextState) torchUsedRef.current = true;
+  };
+
+  const handleReset = () => {
+    stopTimers();
+    cameraRef.current?.stop();
+    torchCoordRef.current?.releaseTorchSession();
+    analyzerRef.current.reset();
+    elapsedRef.current = 0;
+    setIsMeasuring(false);
+    setElapsedSec(0);
+    setTorchRemainingSec(DEFAULT_TORCH_LIMIT_SECONDS);
+    setCameraError(null);
+    setSaveNotice(null);
+    setCompletedScan(null);
+    setMetrics(INITIAL_METRICS);
+  };
+
+  const statusLabelMap: Record<SignalQualityState, string> = {
+    standby: t('statusStandby'),
+    calibrating: t('statusCalibrating'),
+    no_contact: t('statusNoContact'),
+    clipped: t('statusClipped'),
+    motion: t('statusMotion'),
+    low_light: t('statusLowLight'),
+    preliminary: t('statusPreliminary'),
+    locked: t('statusLocked'),
+  };
+
+  const liveTrendPoints = useMemo(
+    () =>
+      metrics.bpmSeries.map((pt) => ({
+        label: `${pt.t.toFixed(0)}s`,
+        bpm: pt.bpm,
+        meta: `${pt.sqi}% SQI`,
+      })),
+    [metrics.bpmSeries],
+  );
+
+  const completedTrendPoints = useMemo(
+    () =>
+      (completedScan?.bpm_series ?? []).map((pt) => ({
+        label: `${pt.t.toFixed(0)}s`,
+        bpm: pt.bpm,
+        meta: `${pt.sqi}% SQI`,
+      })),
+    [completedScan],
+  );
+
+  const isHealthyLock = metrics.state === 'locked';
+  const isWarningState =
+    metrics.state === 'no_contact' ||
+    metrics.state === 'clipped' ||
+    metrics.state === 'motion' ||
+    metrics.state === 'low_light';
+
+  return (
+    <div className="space-y-6">
+      {/* Top Grid: Live BPM + Waveform on Left, Camera & Controls on Right */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left Column: Telemetry + Graphs */}
+        <div className="space-y-6 lg:col-span-8">
+          {/* Primary Heart Rate & Vital Signs Card */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-5">
+              <div className="flex items-center gap-4">
+                <div
+                  className={`flex size-14 items-center justify-center rounded-2xl border ${
+                    isMeasuring
+                      ? 'border-red-200 bg-red-50 text-red-600'
+                      : 'border-slate-200 bg-slate-50 text-slate-500'
+                  }`}
+                >
+                  <HeartPulse className="size-7" strokeWidth={1.6} aria-hidden="true" />
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">{t('metricHeartRate')}</p>
+                  <div className="flex items-baseline gap-2">
+                    <span
+                      data-testid="live-bpm-value"
+                      className={`font-mono-telemetry text-5xl font-semibold tracking-tight ${
+                        metrics.bpm !== null ? 'text-red-600' : 'text-slate-300'
+                      }`}
+                    >
+                      {metrics.bpm !== null ? metrics.bpm.toFixed(0) : '---'}
+                    </span>
+                    <span className="text-sm font-medium text-slate-500">{t('unitBpm')}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col items-start gap-2 sm:items-end">
+                <div
+                  data-testid="signal-status-badge"
+                  className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
+                    isHealthyLock
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      : isWarningState
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : isMeasuring
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-slate-200 bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`size-2 rounded-full ${
+                      isHealthyLock
+                        ? 'bg-emerald-600'
+                        : isWarningState
+                          ? 'bg-amber-600'
+                          : isMeasuring
+                            ? 'bg-red-600'
+                            : 'bg-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{statusLabelMap[metrics.state]}</span>
+                </div>
+
+                <div className="flex items-center gap-3 text-xs text-slate-500">
+                  <span>
+                    {t('metricSignalQuality')}:{' '}
+                    <strong className="font-mono-telemetry text-slate-900">
+                      {metrics.signalQuality}%
+                    </strong>
+                  </span>
+                  {metrics.dominantChannel && (
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono-telemetry text-[11px] uppercase text-slate-700">
+                      {metrics.dominantChannel}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {metrics.warningKey && (
+              <div
+                role="status"
+                className="mt-4 flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-900"
+              >
+                <AlertTriangle className="size-4 shrink-0 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
+                <span>{t(metrics.warningKey as keyof TranslationDict)}</span>
+              </div>
+            )}
+
+            {/* Extended Metrics Grid */}
+            <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <MetricTile
+                label={t('metricHrvRmssd')}
+                value={metrics.hrvRmssd !== null ? `${metrics.hrvRmssd}` : '---'}
+                unit={t('unitMs')}
+              />
+              <MetricTile
+                label={t('metricHrvSdnn')}
+                value={metrics.hrvSdnn !== null ? `${metrics.hrvSdnn}` : '---'}
+                unit={t('unitMs')}
+              />
+              <MetricTile
+                label={t('metricRespRate')}
+                value={metrics.respiratoryRate !== null ? `${metrics.respiratoryRate}` : '---'}
+                unit={t('unitBrpm')}
+              />
+              <MetricTile
+                label={t('metricPerfusion')}
+                value={metrics.perfusionIndex !== null ? `${metrics.perfusionIndex}` : '---'}
+                unit={t('unitPct')}
+              />
+              <MetricTile
+                label={t('metricStress')}
+                value={metrics.stressIndex !== null ? `${metrics.stressIndex}` : '---'}
+                unit="/100"
+              />
+              <MetricTile
+                label={t('metricRegularity')}
+                value={metrics.rhythmRegularity !== null ? `${metrics.rhythmRegularity}` : '---'}
+                unit={t('unitPct')}
+              />
+            </div>
+
+            {/* Live Pulse Waveform */}
+            <div className="mt-6">
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  {t('panelPulseWaveform')}
+                </h2>
+                <span className="font-mono-telemetry text-xs text-slate-500">
+                  {metrics.fps > 0 ? `${metrics.fps.toFixed(1)} FPS` : '--- FPS'}
+                </span>
+              </div>
+              <PulseWaveformCanvas
+                samples={metrics.filteredWaveform}
+                isActive={isMeasuring}
+                waitingLabel={isMeasuring ? t('statusCalibrating') : t('statusStandby')}
+                ariaLabel={`${t('panelPulseWaveform')}: ${metrics.bpm ?? '---'} ${t('unitBpm')}`}
+              />
+            </div>
+          </section>
+
+          {/* Live Heart Rate Trend & Raw RGB Row */}
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <h2 className="mb-3 text-sm font-semibold text-slate-900">{t('panelHrTrend')}</h2>
+              <HeartRateTrendChart
+                points={liveTrendPoints}
+                emptyText={t('statusCalibrating')}
+                unitLabel={t('unitBpm')}
+                height={180}
+              />
+            </section>
+
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <h2 className="mb-3 text-sm font-semibold text-slate-900">{t('panelRawRgb')}</h2>
+              <RgbChannelsChart
+                history={metrics.rawRgbHistory}
+                dominantChannel={metrics.dominantChannel}
+              />
+            </section>
+          </div>
+        </div>
+
+        {/* Right Column: Camera Preview + Flashlight & Controls + Session Telemetry */}
+        <div className="space-y-6 lg:col-span-4">
+          {/* Camera Preview */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900">{t('panelCameraPreview')}</h2>
+              <span className="rounded-md bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700">
+                {mode === 'fingertip' ? t('modeFingertip') : t('modeFace')}
+              </span>
+            </div>
+
+            <div className="relative aspect-[4/3] w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-900">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                className={`size-full object-cover ${isMeasuring ? 'opacity-100' : 'opacity-0'}`}
+              />
+
+              {!isMeasuring && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-50 text-slate-500">
+                  <CameraOff className="size-8 text-slate-400" strokeWidth={1.5} aria-hidden="true" />
+                  <span className="text-xs font-medium">{t('statusStandby')}</span>
+                </div>
+              )}
+
+              {isMeasuring && mode === 'fingertip' && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="size-24 rounded-xl border-2 border-dashed border-red-400 bg-red-500/10" />
+                </div>
+              )}
+
+              {isMeasuring && mode === 'face' && (
+                <div className="pointer-events-none absolute inset-0">
+                  <div className="absolute left-[42%] top-[22%] h-[12%] w-[16%] rounded border border-red-400 bg-red-500/10" />
+                  <div className="absolute left-[31%] top-[50%] h-[12%] w-[14%] rounded border border-red-400 bg-red-500/10" />
+                  <div className="absolute left-[55%] top-[50%] h-[12%] w-[14%] rounded border border-red-400 bg-red-500/10" />
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Controls Card */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h2 className="mb-3 text-sm font-semibold text-slate-900">{t('panelControls')}</h2>
+
+            {/* Mode Switcher */}
+            <div className="grid grid-cols-2 gap-2 rounded-[10px] bg-slate-100 p-1">
+              <button
+                type="button"
+                disabled={isMeasuring}
+                onClick={() => handleModeChange('fingertip')}
+                className={`min-h-10 rounded-lg px-2 text-xs font-medium transition-colors ${
+                  mode === 'fingertip'
+                    ? 'bg-white text-red-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:opacity-60`}
+              >
+                {t('modeFingertip')}
+              </button>
+              <button
+                type="button"
+                disabled={isMeasuring}
+                onClick={() => handleModeChange('face')}
+                className={`min-h-10 rounded-lg px-2 text-xs font-medium transition-colors ${
+                  mode === 'face'
+                    ? 'bg-white text-red-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:opacity-60`}
+              >
+                {t('modeFace')}
+              </button>
+            </div>
+
+            {/* Camera + Flashlight Combined Option */}
+            {mode === 'fingertip' && (
+              <div className="mt-3 flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+                <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={torchWithCamera}
+                    disabled={isMeasuring}
+                    onChange={(e) => setTorchWithCamera(e.target.checked)}
+                    className="size-4 accent-red-600"
+                  />
+                  <Flashlight className="size-4 text-red-600" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('torchToggleLabel')}</span>
+                </label>
+                {isMeasuring && cameraInfo.torchSupported && (
+                  <button
+                    type="button"
+                    onClick={handleToggleTorchLive}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                      cameraInfo.torchActive
+                        ? 'bg-red-600 text-white'
+                        : 'border border-slate-300 bg-white text-slate-700'
+                    }`}
+                  >
+                    {cameraInfo.torchActive ? t('torchOn') : t('torchOff')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {cameraError && (
+              <div
+                role="alert"
+                className="mt-3 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800"
+              >
+                {cameraError}
+              </div>
+            )}
+
+            {/* Primary Start / Stop Action */}
+            <div className="mt-4 space-y-2.5">
+              {!isMeasuring ? (
+                <button
+                  type="button"
+                  data-testid="start-measurement-btn"
+                  onClick={handleStart}
+                  className="flex min-h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-red-600 px-4 text-sm font-medium text-white transition-colors hover:bg-red-700"
+                >
+                  <Play className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                  <Camera className="size-4" strokeWidth={1.5} aria-hidden="true" />
+                  <span>
+                    {mode === 'fingertip' ? t('startCameraAndFlash') : t('startFaceCamera')}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="stop-measurement-btn"
+                  onClick={() => void stopCameraAndFinalize('manual')}
+                  className="flex min-h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-slate-900 px-4 text-sm font-medium text-white transition-colors hover:bg-slate-800"
+                >
+                  <Square className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t('stopMeasurement')}</span>
+                </button>
+              )}
+
+              {isMeasuring && cameraInfo.torchActive && (
+                <button
+                  type="button"
+                  onClick={() => void stopCameraAndFinalize('manual')}
+                  className="flex min-h-10 w-full items-center justify-center gap-2 rounded-[10px] border border-amber-300 bg-amber-50 px-3 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100"
+                >
+                  <Flame className="size-4 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
+                  <span>
+                    {t('tooWarmStop')} ({torchRemainingSec}s)
+                  </span>
+                </button>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  className="flex min-h-10 items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <RotateCcw className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('resetSession')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAudioEnabled((prev) => !prev)}
+                  className={`flex min-h-10 items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-medium transition-colors ${
+                    audioEnabled
+                      ? 'border-red-300 bg-red-50 text-red-700'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {audioEnabled ? (
+                    <Volume2 className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+                  ) : (
+                    <VolumeX className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+                  )}
+                  <span>{t('audioPulseLabel')}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Diagnostic Recording Checkbox */}
+            <div className="mt-4 border-t border-slate-100 pt-3">
+              <label className="flex items-center gap-2 text-xs text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={recordDiagnostics}
+                  onChange={(e) => setRecordDiagnostics(e.target.checked)}
+                  className="size-4 accent-red-600"
+                />
+                <span>{t('recordDiagnosticsLabel')}</span>
+              </label>
+
+              {recordDiagnostics && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerTextDownload(
+                      `pulso-diagnostics-${new Date().toISOString().slice(0, 10)}.csv`,
+                      buildDiagnosticsCsv(analyzerRef.current.getDiagnostics()),
+                      'text/csv;charset=utf-8',
+                    )
+                  }
+                  className="mt-2.5 flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100"
+                >
+                  <Download className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('downloadDiagnosticsCsv')}</span>
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* Session Telemetry Table */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h2 className="mb-3 text-sm font-semibold text-slate-900">
+              {t('panelSessionTelemetry')}
+            </h2>
+            <dl className="divide-y divide-slate-100 text-xs">
+              <TelemetryRow
+                label={t('labelFps')}
+                value={metrics.fps > 0 ? `${metrics.fps.toFixed(1)} FPS` : '---'}
+              />
+              <TelemetryRow
+                label={t('labelFlashlight')}
+                value={
+                  mode === 'face'
+                    ? 'N/A'
+                    : cameraInfo.torchActive
+                      ? t('torchOn')
+                      : isMeasuring && !cameraInfo.torchSupported
+                        ? t('torchUnsupported')
+                        : t('torchOff')
+                }
+              />
+              <TelemetryRow
+                label={t('labelTorchTimer')}
+                value={
+                  cameraInfo.torchActive
+                    ? `${torchRemainingSec}s / ${DEFAULT_TORCH_LIMIT_SECONDS}s`
+                    : `${DEFAULT_TORCH_LIMIT_SECONDS}s`
+                }
+              />
+              <TelemetryRow label={t('labelExposure')} value={cameraInfo.exposureInfo} />
+              <TelemetryRow label={t('labelDuration')} value={formatDuration(elapsedSec)} />
+              <TelemetryRow label={t('labelPulses')} value={String(metrics.detectedPulses)} />
+            </dl>
+          </section>
+        </div>
+      </div>
+
+      {/* Completed Scan Report Card with Suggestions, Print, PDF, and CSV Download */}
+      {(completedScan || savingScan) && (
+        <section
+          data-testid="completed-scan-report"
+          className="print-surface rounded-2xl border border-red-200 bg-white p-6 shadow-sm"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex size-10 items-center justify-center rounded-xl bg-red-600 text-white">
+                <CheckCircle2 className="size-5" strokeWidth={1.75} aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">{t('panelResultsTitle')}</h2>
+                <p className="text-xs text-slate-500">
+                  {profile.full_name} • {profile.age}y •{' '}
+                  {completedScan
+                    ? new Date(completedScan.measured_at).toLocaleString()
+                    : t('saving')}
+                </p>
+              </div>
+            </div>
+
+            {completedScan && (
+              <div className="no-print flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="flex min-h-10 items-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <Printer className="size-4" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('printReport')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadSessionPdf(completedScan, profile)}
+                  className="flex min-h-10 items-center gap-1.5 rounded-[10px] bg-red-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-red-700"
+                >
+                  <FileText className="size-4" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('downloadSessionPdf')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerTextDownload(
+                      `pulso-session-${completedScan.measured_at.slice(0, 10)}.csv`,
+                      buildSessionSummaryCsv(completedScan),
+                      'text/csv;charset=utf-8',
+                    )
+                  }
+                  className="flex min-h-10 items-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <Download className="size-4" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('downloadSessionCsv')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {saveNotice && (
+            <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {saveNotice}
+            </p>
+          )}
+
+          {completedScan && (
+            <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div className="space-y-4 lg:col-span-6">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <MetricTile
+                    label={t('metricHeartRate')}
+                    value={`${completedScan.bpm}`}
+                    unit={t('unitBpm')}
+                    highlight
+                  />
+                  <MetricTile
+                    label={t('metricHrvRmssd')}
+                    value={completedScan.hrv_rmssd !== null ? `${completedScan.hrv_rmssd}` : '---'}
+                    unit={t('unitMs')}
+                  />
+                  <MetricTile
+                    label={t('metricRespRate')}
+                    value={
+                      completedScan.respiratory_rate !== null
+                        ? `${completedScan.respiratory_rate}`
+                        : '---'
+                    }
+                    unit={t('unitBrpm')}
+                  />
+                  <MetricTile
+                    label={t('metricPerfusion')}
+                    value={
+                      completedScan.perfusion_index !== null
+                        ? `${completedScan.perfusion_index}`
+                        : '---'
+                    }
+                    unit={t('unitPct')}
+                  />
+                  <MetricTile
+                    label={t('metricStress')}
+                    value={
+                      completedScan.stress_index !== null ? `${completedScan.stress_index}` : '---'
+                    }
+                    unit="/100"
+                  />
+                  <MetricTile
+                    label={t('metricSignalQuality')}
+                    value={`${completedScan.signal_quality}`}
+                    unit={t('unitPct')}
+                  />
+                </div>
+
+                <div>
+                  <h3 className="mb-2 text-xs font-semibold text-slate-700">{t('panelHrTrend')}</h3>
+                  <HeartRateTrendChart
+                    points={completedTrendPoints}
+                    emptyText={t('statusCalibrating')}
+                    unitLabel={t('unitBpm')}
+                    height={150}
+                  />
+                </div>
+              </div>
+
+              <div className="lg:col-span-6">
+                <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <Activity className="size-4 text-red-600" strokeWidth={1.5} aria-hidden="true" />
+                  <span>{t('personalizedSuggestions')}</span>
+                </h3>
+                <div className="space-y-3">
+                  {completedScan.suggestions.map((s) => (
+                    <div
+                      key={s.id}
+                      className={`rounded-xl border p-3.5 ${
+                        s.severity === 'caution'
+                          ? 'border-red-200 bg-red-50/70'
+                          : s.severity === 'attention'
+                            ? 'border-amber-200 bg-amber-50/70'
+                            : 'border-slate-200 bg-slate-50/70'
+                      }`}
+                    >
+                      <p className="text-sm font-semibold text-slate-900">
+                        {t(s.titleKey as keyof TranslationDict, s.params)}
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                        {t(s.bodyKey as keyof TranslationDict, s.params)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function MetricTile({
+  label,
+  value,
+  unit,
+  highlight = false,
+}: {
+  label: string;
+  value: string;
+  unit: string;
+  highlight?: boolean;
+}) {
+  return (
+    <div
+      className={`rounded-xl border px-3 py-2.5 ${
+        highlight ? 'border-red-200 bg-red-50/60' : 'border-slate-200 bg-slate-50/50'
+      }`}
+    >
+      <p className="truncate text-[11px] font-medium text-slate-500">{label}</p>
+      <p className="mt-1 flex items-baseline gap-1">
+        <span
+          className={`font-mono-telemetry text-lg font-semibold ${
+            highlight ? 'text-red-700' : 'text-slate-900'
+          }`}
+        >
+          {value}
+        </span>
+        <span className="text-[11px] text-slate-500">{unit}</span>
+      </p>
+    </div>
+  );
+}
+
+function TelemetryRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between py-2.5">
+      <dt className="text-slate-500">{label}</dt>
+      <dd className="font-mono-telemetry font-medium text-slate-900">{value}</dd>
+    </div>
+  );
+}
