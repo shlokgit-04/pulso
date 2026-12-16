@@ -19,9 +19,9 @@ export function SettingsView({
   onOpenTerms,
 }: SettingsViewProps) {
   const { language, t } = useI18n();
-  const [fullName, setFullName] = useState(profile.full_name);
-  const [age, setAge] = useState(String(profile.age));
-  const [gender, setGender] = useState<GenderOption>(profile.gender);
+  const [fullName, setFullName] = useState(profile.full_name ?? '');
+  const [age, setAge] = useState(String(profile.age ?? 25));
+  const [gender, setGender] = useState<GenderOption>(profile.gender ?? 'prefer_not_to_say');
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
   const [error, setError] = useState<string | null>(null);

@@ -9,8 +9,9 @@ const profile30M: UserProfile = {
   age: 30,
   gender: 'male',
   preferred_language: 'en',
+  terms_accepted: true,
   accepted_terms_at: '2026-12-01T10:00:00Z',
-  terms_version: '1.0',
+  terms_version: '2.0',
 };
 
 function makeMeasurement(overrides: Partial<MeasurementRecord> = {}): MeasurementRecord {

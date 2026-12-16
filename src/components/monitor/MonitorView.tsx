@@ -21,6 +21,7 @@ import { useI18n } from '../../i18n/I18nContext';
 import type { TranslationDict } from '../../i18n/translations';
 import { generateMeasurementSuggestions } from '../../lib/health/insights';
 import { CameraPpgController, type CameraCapabilitiesInfo } from '../../lib/ppg/cameraController';
+import { captureVideoFrameAsJpegBlob } from '../../lib/ppg/frameCapture';
 import { playPulseBeep } from '../../lib/ppg/pulseAudio';
 import { PpgAnalyzer } from '../../lib/ppg/signalProcessor';
 import { DEFAULT_TORCH_LIMIT_SECONDS, TorchSafetyCoordinator } from '../../lib/ppg/torchSafety';
@@ -37,7 +38,7 @@ import type {
   SignalQualityState,
   UserProfile,
 } from '../../types/pulso';
-import type { SaveMeasurementInput } from '../../lib/api/pulsoApi';
+import type { SaveMeasurementInput, UploadDiagnosticFrameInput } from '../../lib/api/pulsoApi';
 import { HeartRateTrendChart } from '../charts/HeartRateTrendChart';
 import { PulseWaveformCanvas } from '../charts/PulseWaveformCanvas';
 import { RgbChannelsChart } from '../charts/RgbChannelsChart';
@@ -45,6 +46,8 @@ import { RgbChannelsChart } from '../charts/RgbChannelsChart';
 interface MonitorViewProps {
   profile: UserProfile;
   onSaveMeasurement: (input: SaveMeasurementInput) => Promise<MeasurementRecord>;
+  onUploadDiagnosticFrame?: (input: UploadDiagnosticFrameInput) => Promise<void>;
+  onRequestConsent?: () => void;
 }
 
 const INITIAL_METRICS: PpgLiveMetrics = {
@@ -74,7 +77,12 @@ function formatDuration(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
+export function MonitorView({
+  profile,
+  onSaveMeasurement,
+  onUploadDiagnosticFrame,
+  onRequestConsent,
+}: MonitorViewProps) {
   const { t } = useI18n();
   const [mode, setMode] = useState<MeasurementMode>('fingertip');
   const [torchWithCamera, setTorchWithCamera] = useState(true);
@@ -83,6 +91,7 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
   const [isMeasuring, setIsMeasuring] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [torchRemainingSec, setTorchRemainingSec] = useState(DEFAULT_TORCH_LIMIT_SECONDS);
+  const [snapshotsSentCount, setSnapshotsSentCount] = useState(0);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [savingScan, setSavingScan] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -99,6 +108,11 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
   const cameraRef = useRef<CameraPpgController | null>(null);
   const torchCoordRef = useRef<TorchSafetyCoordinator | null>(null);
   const timerRef = useRef<number | null>(null);
+  const snapshotIntervalRef = useRef<number | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const activeModeRef = useRef<MeasurementMode>('fingertip');
+  const captureGenerationRef = useRef(0);
+  const latestMetricsRef = useRef<PpgLiveMetrics>(INITIAL_METRICS);
   const lastBeepedBeatRef = useRef<number | null>(null);
   const elapsedRef = useRef(0);
   const torchUsedRef = useRef(false);
@@ -107,19 +121,28 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
   const stopHandlerRef = useRef<(reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => Promise<void>>(async () => {});
 
   const stopTimers = useCallback(() => {
+    captureGenerationRef.current += 1;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    if (snapshotIntervalRef.current !== null) {
+      window.clearInterval(snapshotIntervalRef.current);
+      snapshotIntervalRef.current = null;
     }
   }, []);
 
   const stopCameraAndFinalize = useCallback(
     async (reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => {
       stopTimers();
+      isMeasuringRef.current = false;
       cameraRef.current?.stop();
       torchCoordRef.current?.releaseTorchSession();
       setIsMeasuring(false);
       setCameraInfo((prev) => ({ ...prev, torchActive: false }));
+
+      const currentSessionId = activeSessionIdRef.current;
+      activeSessionIdRef.current = null;
 
       if (reason === 'unmount') return;
 
@@ -139,6 +162,7 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
         );
 
         const payload: SaveMeasurementInput = {
+          session_id: currentSessionId ?? undefined,
           mode,
           bpm: summary.bpm,
           hrv_rmssd: summary.hrvRmssd,
@@ -240,7 +264,13 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
   };
 
   const handleStart = async () => {
+    if (!profile.terms_accepted) {
+      setCameraError(t('consentRequiredError'));
+      onRequestConsent?.();
+      return;
+    }
     if (!videoRef.current || !cameraRef.current) return;
+    stopTimers();
     setCameraError(null);
     setSaveNotice(null);
     setCompletedScan(null);
@@ -249,9 +279,18 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
     lastBeepedBeatRef.current = null;
     elapsedRef.current = 0;
     torchUsedRef.current = mode === 'fingertip' && torchWithCamera;
+    const sessionId = crypto.randomUUID();
+    activeSessionIdRef.current = sessionId;
+    activeModeRef.current = mode;
+    captureGenerationRef.current += 1;
+    const generation = captureGenerationRef.current;
+
     setElapsedSec(0);
+    setSnapshotsSentCount(0);
     setTorchRemainingSec(DEFAULT_TORCH_LIMIT_SECONDS);
-    setMetrics({ ...INITIAL_METRICS, state: 'calibrating' });
+    const initialCalib = { ...INITIAL_METRICS, state: 'calibrating' as const };
+    latestMetricsRef.current = initialCalib;
+    setMetrics(initialCalib);
 
     if (mode === 'fingertip' && torchWithCamera) {
       torchCoordRef.current?.claimTorchSession();
@@ -268,12 +307,14 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
         },
         onSample: (sample) => {
           const next = analyzerRef.current.pushSample(sample);
+          latestMetricsRef.current = next;
           setMetrics(next);
         },
         onError: (msg) => setCameraError(msg),
       });
 
       setCameraInfo(capInfo);
+      isMeasuringRef.current = true;
       setIsMeasuring(true);
 
       const startedAt = Date.now();
@@ -289,7 +330,54 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
           }
         }
       }, 250);
+
+      // Capture compressed diagnostic frame every 10 seconds strictly during an active consented session
+      snapshotIntervalRef.current = window.setInterval(() => {
+        if (
+          generation !== captureGenerationRef.current ||
+          !isMeasuringRef.current ||
+          !profile.terms_accepted ||
+          !videoRef.current ||
+          !activeSessionIdRef.current ||
+          !onUploadDiagnosticFrame
+        ) {
+          return;
+        }
+        const capturedAt = new Date().toISOString();
+        const snapBpm = latestMetricsRef.current.bpm;
+        const snapSqi = latestMetricsRef.current.signalQuality;
+        const currentSid = activeSessionIdRef.current;
+        const currentMode = activeModeRef.current;
+
+        void captureVideoFrameAsJpegBlob(videoRef.current, 480, 0.72)
+          .then(async (frameBlob) => {
+            if (
+              !frameBlob ||
+              generation !== captureGenerationRef.current ||
+              !isMeasuringRef.current
+            ) {
+              return;
+            }
+            await onUploadDiagnosticFrame({
+              sessionId: currentSid,
+              mode: currentMode,
+              bpm: snapBpm,
+              signalQuality: snapSqi,
+              capturedAt,
+              frameBlob,
+            });
+            if (generation === captureGenerationRef.current) {
+              setSnapshotsSentCount((prev) => prev + 1);
+            }
+          })
+          .catch(() => {
+            // Keep optical PPG monitoring resilient on transient snapshot upload failures
+          });
+      }, 10_000);
     } catch (err) {
+      stopTimers();
+      isMeasuringRef.current = false;
+      activeSessionIdRef.current = null;
       setIsMeasuring(false);
       setCameraError(err instanceof Error ? err.message : 'Unable to start camera');
     }
@@ -303,16 +391,20 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
 
   const handleReset = () => {
     stopTimers();
+    isMeasuringRef.current = false;
+    activeSessionIdRef.current = null;
     cameraRef.current?.stop();
     torchCoordRef.current?.releaseTorchSession();
     analyzerRef.current.reset();
     elapsedRef.current = 0;
     setIsMeasuring(false);
     setElapsedSec(0);
+    setSnapshotsSentCount(0);
     setTorchRemainingSec(DEFAULT_TORCH_LIMIT_SECONDS);
     setCameraError(null);
     setSaveNotice(null);
     setCompletedScan(null);
+    latestMetricsRef.current = INITIAL_METRICS;
     setMetrics(INITIAL_METRICS);
   };
 
@@ -356,6 +448,24 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
 
   return (
     <div className="space-y-5 lg:space-y-6">
+      {!profile.terms_accepted && (
+        <div
+          role="alert"
+          className="no-print flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-900 sm:text-sm"
+        >
+          <span>{t('consentRequiredError')}</span>
+          {onRequestConsent && (
+            <button
+              type="button"
+              onClick={onRequestConsent}
+              className="min-h-9 rounded-[10px] bg-red-600 px-3.5 text-xs font-medium text-white hover:bg-red-700"
+            >
+              {t('consentAcceptContinue')}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Sticky Mobile Live Vitals & Camera/Flashlight Control HUD (zero scroll on phone) */}
       <div className="no-print sticky top-[61px] z-[10] -mx-4 border-b border-red-200 bg-white/95 px-4 py-3 shadow-xs backdrop-blur-xs lg:hidden">
         <div className="flex items-center justify-between gap-3">
@@ -426,8 +536,9 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
               <button
                 type="button"
                 data-testid="mobile-start-btn"
+                disabled={!profile.terms_accepted}
                 onClick={handleStart}
-                className="flex min-h-11 items-center gap-1.5 rounded-[10px] bg-red-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-red-700"
+                className="flex min-h-11 items-center gap-1.5 rounded-[10px] bg-red-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Play className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                 <span>
@@ -485,18 +596,30 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
             )}
           </div>
         ) : (
-          cameraInfo.torchActive && (
-            <button
-              type="button"
-              onClick={() => void stopCameraAndFinalize('manual')}
-              className="mt-2 flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-medium text-amber-900"
+          <div className="mt-2 space-y-2">
+            <div
+              data-testid="mobile-telehealth-active-badge"
+              className="flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-800"
             >
-              <Flame className="size-3.5 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
-              <span>
-                {t('tooWarmStop')} ({torchRemainingSec}s)
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-red-600" aria-hidden="true" />
+                <span>{t('telehealthActiveBadge')}</span>
               </span>
-            </button>
-          )
+              <span className="font-mono-telemetry tabular-nums">#{snapshotsSentCount}</span>
+            </div>
+            {cameraInfo.torchActive && (
+              <button
+                type="button"
+                onClick={() => void stopCameraAndFinalize('manual')}
+                className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-medium text-amber-900"
+              >
+                <Flame className="size-3.5 text-amber-700" strokeWidth={1.5} aria-hidden="true" />
+                <span>
+                  {t('tooWarmStop')} ({torchRemainingSec}s)
+                </span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -534,31 +657,42 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
               </div>
 
               <div className="flex flex-col items-start gap-2 sm:items-end">
-                <div
-                  data-testid="signal-status-badge"
-                  className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
-                    isHealthyLock
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                      : isWarningState
-                        ? 'border-amber-200 bg-amber-50 text-amber-800'
-                        : isMeasuring
-                          ? 'border-red-200 bg-red-50 text-red-700'
-                          : 'border-slate-200 bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  <span
-                    className={`size-2 rounded-full ${
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {isMeasuring && (
+                    <div
+                      data-testid="telehealth-active-badge"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-3 py-1 text-xs font-medium text-red-800"
+                    >
+                      <span className="size-2 rounded-full bg-red-600" aria-hidden="true" />
+                      <span>{t('telehealthActiveBadge')}</span>
+                    </div>
+                  )}
+                  <div
+                    data-testid="signal-status-badge"
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
                       isHealthyLock
-                        ? 'bg-emerald-600'
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                         : isWarningState
-                          ? 'bg-amber-600'
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
                           : isMeasuring
-                            ? 'bg-red-600'
-                            : 'bg-slate-400'
+                            ? 'border-red-200 bg-red-50 text-red-700'
+                            : 'border-slate-200 bg-slate-100 text-slate-600'
                     }`}
-                    aria-hidden="true"
-                  />
-                  <span>{statusLabelMap[metrics.state]}</span>
+                  >
+                    <span
+                      className={`size-2 rounded-full ${
+                        isHealthyLock
+                          ? 'bg-emerald-600'
+                          : isWarningState
+                            ? 'bg-amber-600'
+                            : isMeasuring
+                              ? 'bg-red-600'
+                              : 'bg-slate-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{statusLabelMap[metrics.state]}</span>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-3 text-xs text-slate-500">
@@ -783,8 +917,9 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
                 <button
                   type="button"
                   data-testid="start-measurement-btn"
+                  disabled={!profile.terms_accepted}
                   onClick={handleStart}
-                  className="flex min-h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-red-600 px-4 text-sm font-medium text-white transition-colors hover:bg-red-700"
+                  className="flex min-h-11 w-full items-center justify-center gap-2 rounded-[10px] bg-red-600 px-4 text-sm font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Play className="size-4" strokeWidth={1.75} aria-hidden="true" />
                   <Camera className="size-4" strokeWidth={1.5} aria-hidden="true" />
@@ -910,6 +1045,7 @@ export function MonitorView({ profile, onSaveMeasurement }: MonitorViewProps) {
               <TelemetryRow label={t('labelExposure')} value={cameraInfo.exposureInfo} />
               <TelemetryRow label={t('labelDuration')} value={formatDuration(elapsedSec)} />
               <TelemetryRow label={t('labelPulses')} value={String(metrics.detectedPulses)} />
+              <TelemetryRow label={t('telehealthSnapshotSent')} value={String(snapshotsSentCount)} />
             </dl>
           </section>
         </div>

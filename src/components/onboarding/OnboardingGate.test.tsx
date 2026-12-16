@@ -12,8 +12,9 @@ describe('OnboardingGate', () => {
       age: 28,
       gender: 'female',
       preferred_language: 'en',
+      terms_accepted: true,
       accepted_terms_at: new Date().toISOString(),
-      terms_version: '1.0',
+      terms_version: '2.0',
     });
 
     render(

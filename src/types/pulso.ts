@@ -16,14 +16,26 @@ export type SignalQualityState =
 export interface UserProfile {
   user_id: string;
   email: string | null;
-  full_name: string;
-  age: number;
-  gender: GenderOption;
+  full_name: string | null;
+  age: number | null;
+  gender: GenderOption | null;
   preferred_language: LanguageCode;
+  terms_accepted: boolean;
   accepted_terms_at: string;
   terms_version: string;
   created_at?: string;
   updated_at?: string;
+}
+
+export function isProfileComplete(profile: UserProfile | null): boolean {
+  if (!profile) return false;
+  return Boolean(
+    profile.terms_accepted &&
+      profile.full_name &&
+      profile.full_name.trim().length > 0 &&
+      typeof profile.age === 'number' &&
+      profile.gender !== null,
+  );
 }
 
 export interface SuggestionItem {
@@ -78,6 +90,7 @@ export interface PpgLiveMetrics {
 export interface MeasurementRecord {
   id: string;
   user_id: string;
+  session_id?: string | null;
   measured_at: string;
   mode: MeasurementMode;
   bpm: number;
@@ -102,6 +115,56 @@ export interface DiagnosticEventRecord {
   kind: 'frame' | 'window' | 'peak' | 'camera' | 'event';
   media_time_s: number;
   detail: Record<string, string | number | boolean | null>;
+}
+
+export interface DiagnosticSnapshotRecord {
+  id: string;
+  session_id: string;
+  captured_at: string;
+  mode: MeasurementMode;
+  bpm: number | null;
+  signal_quality: number | null;
+  byte_size: number;
+  image_url: string | null;
+}
+
+export interface AdminSessionRecord {
+  session_key: string;
+  session_id: string | null;
+  measurement_id: string | null;
+  user_id: string;
+  user_email: string | null;
+  user_name: string | null;
+  user_age: number | null;
+  user_gender: GenderOption | null;
+  status: 'live' | 'in_progress' | 'completed';
+  timestamp: string;
+  mode: MeasurementMode;
+  bpm: number | null;
+  hrv_rmssd: number | null;
+  hrv_sdnn: number | null;
+  respiratory_rate: number | null;
+  perfusion_index: number | null;
+  stress_index: number | null;
+  signal_quality: number;
+  rhythm_regularity: number | null;
+  duration_seconds: number;
+  detected_pulses: number;
+  torch_used: boolean;
+  snapshots: DiagnosticSnapshotRecord[];
+}
+
+export interface AdminDashboardData {
+  admin_email: string;
+  stats: {
+    total_users: number;
+    consented_users: number;
+    total_sessions: number;
+    live_sessions: number;
+    total_snapshots: number;
+  };
+  users: UserProfile[];
+  sessions: AdminSessionRecord[];
 }
 
 export interface PeriodSummary {

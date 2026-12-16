@@ -1,4 +1,5 @@
 import type {
+  AdminDashboardData,
   GenderOption,
   LanguageCode,
   MeasurementMode,
@@ -22,6 +23,7 @@ export interface SaveProfileInput {
 }
 
 export interface SaveMeasurementInput {
+  session_id?: string;
   mode: MeasurementMode;
   bpm: number;
   hrv_rmssd: number | null;
@@ -42,6 +44,15 @@ export interface SaveMeasurementInput {
   measured_at?: string;
 }
 
+export interface UploadDiagnosticFrameInput {
+  sessionId: string;
+  mode: MeasurementMode;
+  bpm: number | null;
+  signalQuality: number | null;
+  capturedAt: string;
+  frameBlob: Blob;
+}
+
 type TokenGetter = () => Promise<string | null>;
 
 async function requestJson<T>(
@@ -54,12 +65,19 @@ async function requestJson<T>(
     throw new Error('Authentication session unavailable');
   }
 
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  const baseHeaders: Record<string, string> = {
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${token}`,
+  };
+  if (!isFormData) {
+    baseHeaders['Content-Type'] = 'application/json';
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
-      'Content-Type': 'application/json',
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${token}`,
+      ...baseHeaders,
       ...(init.headers ?? {}),
     },
   });
@@ -72,11 +90,38 @@ async function requestJson<T>(
 }
 
 export const pulsoApi = {
-  async getMe(getToken: TokenGetter): Promise<UserProfile | null> {
-    const data = await requestJson<{ profile: UserProfile | null }>('/me', getToken, {
-      method: 'GET',
-    });
-    return data.profile;
+  async getMe(getToken: TokenGetter): Promise<{ profile: UserProfile | null; is_admin: boolean }> {
+    const data = await requestJson<{ profile: UserProfile | null; is_admin?: boolean }>(
+      '/me',
+      getToken,
+      { method: 'GET' },
+    );
+    return {
+      profile: data.profile,
+      is_admin: Boolean(data.is_admin),
+    };
+  },
+
+  async acceptConsent(
+    getToken: TokenGetter,
+    input: { preferred_language: LanguageCode; email?: string | null },
+  ): Promise<{ profile: UserProfile; is_admin: boolean }> {
+    const data = await requestJson<{ profile: UserProfile; is_admin?: boolean }>(
+      '/consent',
+      getToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          accepted_terms: true,
+          preferred_language: input.preferred_language,
+          email: input.email ?? null,
+        }),
+      },
+    );
+    return {
+      profile: data.profile,
+      is_admin: Boolean(data.is_admin),
+    };
   },
 
   async saveProfile(getToken: TokenGetter, input: SaveProfileInput): Promise<UserProfile> {
@@ -130,6 +175,31 @@ export const pulsoApi = {
     return data.measurement;
   },
 
+  async uploadDiagnosticFrame(
+    getToken: TokenGetter,
+    input: UploadDiagnosticFrameInput,
+  ): Promise<{ id: string; session_id: string; captured_at: string }> {
+    const form = new FormData();
+    form.append('frame', input.frameBlob, 'diagnostic-frame.jpg');
+    form.append('session_id', input.sessionId);
+    form.append('mode', input.mode);
+    form.append('captured_at', input.capturedAt);
+    if (input.bpm !== null && Number.isFinite(input.bpm)) {
+      form.append('bpm', String(Number(input.bpm.toFixed(1))));
+    }
+    if (input.signalQuality !== null && Number.isFinite(input.signalQuality)) {
+      form.append('signal_quality', String(Math.round(input.signalQuality)));
+    }
+
+    const data = await requestJson<{
+      snapshot: { id: string; session_id: string; captured_at: string };
+    }>('/diagnostic-frames', getToken, {
+      method: 'POST',
+      body: form,
+    });
+    return data.snapshot;
+  },
+
   async deleteMeasurement(getToken: TokenGetter, id: string): Promise<void> {
     await requestJson<{ deleted: boolean }>(`/measurements/${encodeURIComponent(id)}`, getToken, {
       method: 'DELETE',
@@ -139,6 +209,12 @@ export const pulsoApi = {
   async clearMeasurements(getToken: TokenGetter): Promise<void> {
     await requestJson<{ cleared: boolean }>('/measurements', getToken, {
       method: 'DELETE',
+    });
+  },
+
+  async getAdminSessions(getToken: TokenGetter): Promise<AdminDashboardData> {
+    return await requestJson<AdminDashboardData>('/admin/sessions', getToken, {
+      method: 'GET',
     });
   },
 };

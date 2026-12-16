@@ -14,11 +14,14 @@ import {
   HeartPulse,
   Menu,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { AdminPanelView } from './components/admin/AdminPanelView';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { HowItWorksView } from './components/guide/HowItWorksView';
+import { TelehealthConsentModal } from './components/legal/TelehealthConsentModal';
 import { TermsModal } from './components/legal/TermsModal';
 import { MonitorView } from './components/monitor/MonitorView';
 import { OnboardingGate } from './components/onboarding/OnboardingGate';
@@ -29,23 +32,49 @@ import {
   pulsoApi,
   type SaveMeasurementInput,
   type SaveProfileInput,
+  type UploadDiagnosticFrameInput,
 } from './lib/api/pulsoApi';
-import type { LanguageCode, MeasurementRecord, UserProfile } from './types/pulso';
+import { isClinicianAdminEmail } from './lib/auth/admin';
+import {
+  isProfileComplete,
+  type LanguageCode,
+  type MeasurementRecord,
+  type UserProfile,
+} from './types/pulso';
 
-type ActiveTab = 'monitor' | 'reports' | 'guide' | 'settings';
+type ActiveTab = 'monitor' | 'reports' | 'guide' | 'settings' | 'admin';
 
-function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
+function isAdminPath(pathname: string): boolean {
+  return pathname === '/admin' || pathname.startsWith('/admin/');
+}
+
+function AuthenticatedWorkspace({
+  pathname,
+  onNavigatePath,
+  onOpenTerms,
+}: {
+  pathname: string;
+  onNavigatePath: (path: string, replace?: boolean) => void;
+  onOpenTerms: () => void;
+}) {
   const { getToken } = useAuth();
-  const { user } = useUser();
-  const { setLanguage, t } = useI18n();
+  const { user, isLoaded: userLoaded } = useUser();
+  const { language, setLanguage, t } = useI18n();
 
-  const [tab, setTab] = useState<ActiveTab>('monitor');
+  const primaryEmail = user?.primaryEmailAddress?.emailAddress ?? null;
+  const isVerifiedEmail = user?.primaryEmailAddress?.verification?.status === 'verified';
+  const canAccessAdmin = isClinicianAdminEmail(primaryEmail) && isVerifiedEmail;
+
+  const [tab, setTab] = useState<ActiveTab>(() =>
+    isAdminPath(pathname) ? 'admin' : 'monitor',
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [measurements, setMeasurements] = useState<MeasurementRecord[]>([]);
   const [loadingMeasurements, setLoadingMeasurements] = useState(false);
+  const [consentPromptOpen, setConsentPromptOpen] = useState(false);
   const getTokenRef = useRef(getToken);
   const setLanguageRef = useRef(setLanguage);
 
@@ -57,16 +86,53 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
     setLanguageRef.current = setLanguage;
   }, [setLanguage]);
 
+  // Enforce strict email-based route guard for /admin
+  useEffect(() => {
+    if (!userLoaded) return;
+    if (isAdminPath(pathname)) {
+      if (!canAccessAdmin) {
+        onNavigatePath('/', true);
+        setTab('monitor');
+      } else {
+        setTab('admin');
+      }
+    } else if (tab === 'admin') {
+      setTab('monitor');
+    }
+  }, [canAccessAdmin, onNavigatePath, pathname, tab, userLoaded]);
+
+  const navigateTab = useCallback(
+    (nextTab: ActiveTab) => {
+      if (nextTab === 'admin') {
+        if (!canAccessAdmin) {
+          onNavigatePath('/', true);
+          setTab('monitor');
+          return;
+        }
+        onNavigatePath('/admin');
+        setTab('admin');
+        return;
+      }
+      if (isAdminPath(pathname)) {
+        onNavigatePath('/');
+      }
+      setTab(nextTab);
+    },
+    [canAccessAdmin, onNavigatePath, pathname],
+  );
+
   const loadWorkspace = useCallback(async () => {
     setProfileError(null);
     try {
-      const me = await pulsoApi.getMe(() => getTokenRef.current());
+      const { profile: me } = await pulsoApi.getMe(() => getTokenRef.current());
       setProfile(me);
       if (me) {
         setLanguageRef.current(me.preferred_language);
-        setLoadingMeasurements(true);
-        const rows = await pulsoApi.listMeasurements(() => getTokenRef.current(), { limit: 400 });
-        setMeasurements(rows);
+        if (me.terms_accepted && isProfileComplete(me)) {
+          setLoadingMeasurements(true);
+          const rows = await pulsoApi.listMeasurements(() => getTokenRef.current(), { limit: 400 });
+          setMeasurements(rows);
+        }
       }
     } catch (err) {
       setProfileError(err instanceof Error ? err.message : 'Unable to load workspace');
@@ -79,6 +145,19 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
+
+  const handleAcceptConsent = async () => {
+    const { profile: saved } = await pulsoApi.acceptConsent(getToken, {
+      preferred_language: profile?.preferred_language ?? language,
+      email: primaryEmail,
+    });
+    setProfile(saved);
+    setConsentPromptOpen(false);
+    if (isProfileComplete(saved) && measurements.length === 0) {
+      const rows = await pulsoApi.listMeasurements(getToken, { limit: 400 }).catch(() => []);
+      setMeasurements(rows);
+    }
+  };
 
   const handleSaveProfile = async (input: SaveProfileInput): Promise<UserProfile> => {
     const saved = await pulsoApi.saveProfile(getToken, input);
@@ -111,6 +190,13 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
     return saved;
   };
 
+  const handleUploadDiagnosticFrame = useCallback(
+    async (input: UploadDiagnosticFrameInput): Promise<void> => {
+      await pulsoApi.uploadDiagnosticFrame(() => getTokenRef.current(), input);
+    },
+    [],
+  );
+
   const handleDeleteMeasurement = async (id: string) => {
     await pulsoApi.deleteMeasurement(getToken, id);
     setMeasurements((prev) => prev.filter((m) => m.id !== id));
@@ -121,7 +207,12 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
     setMeasurements([]);
   };
 
-  if (!profileLoaded) {
+  const handleLoadAdminSessions = useCallback(
+    () => pulsoApi.getAdminSessions(() => getTokenRef.current()),
+    [],
+  );
+
+  if (!profileLoaded || !userLoaded) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-slate-50">
         <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-6 py-4 shadow-sm">
@@ -149,17 +240,32 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
     );
   }
 
-  if (!profile) {
+  const requiresConsent = !profile || !profile.terms_accepted || consentPromptOpen;
+
+  if (requiresConsent) {
+    return (
+      <div className="min-h-dvh bg-slate-50">
+        <TelehealthConsentModal
+          open
+          onAccept={handleAcceptConsent}
+          onOpenFullTerms={onOpenTerms}
+        />
+      </div>
+    );
+  }
+
+  if (!profile || !isProfileComplete(profile)) {
     const defaultName =
+      profile?.full_name?.trim() ||
       user?.fullName?.trim() ||
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       '';
-    const primaryEmail = user?.primaryEmailAddress?.emailAddress ?? null;
 
     return (
       <OnboardingGate
         defaultName={defaultName}
         email={primaryEmail}
+        consentAlreadyAccepted={Boolean(profile?.terms_accepted)}
         onSubmit={handleSaveProfile}
         onOpenTerms={onOpenTerms}
       />
@@ -172,6 +278,8 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
     { id: 'guide', label: t('navGuide'), icon: BookOpen },
     { id: 'settings', label: t('navSettings'), icon: Settings },
   ];
+
+  const effectiveTab: ActiveTab = tab === 'admin' && canAccessAdmin ? 'admin' : tab === 'admin' ? 'monitor' : tab;
 
   return (
     <div className="min-h-dvh bg-slate-50">
@@ -203,13 +311,13 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
           <nav aria-label="Primary" className="hidden items-center gap-1 md:flex">
             {navItems.map((item) => {
               const Icon = item.icon;
-              const active = tab === item.id;
+              const active = effectiveTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
                   data-testid={`nav-${item.id}`}
-                  onClick={() => setTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={`flex min-h-10 items-center gap-2 rounded-[10px] px-3.5 text-sm font-medium transition-colors ${
                     active
                       ? 'bg-red-50 text-red-700'
@@ -224,6 +332,22 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
           </nav>
 
           <div className="flex items-center gap-2.5">
+            {canAccessAdmin && (
+              <button
+                type="button"
+                data-testid="nav-admin-panel"
+                onClick={() => navigateTab('admin')}
+                className={`hidden min-h-9 items-center gap-1.5 rounded-[10px] border px-3 text-xs font-medium transition-colors md:inline-flex ${
+                  effectiveTab === 'admin'
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                }`}
+              >
+                <ShieldAlert className="size-3.5" strokeWidth={1.6} aria-hidden="true" />
+                <span>{t('navAdmin')}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenTerms}
@@ -260,13 +384,13 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
             <div className="grid grid-cols-2 gap-2">
               {navItems.map((item) => {
                 const Icon = item.icon;
-                const active = tab === item.id;
+                const active = effectiveTab === item.id;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      setTab(item.id);
+                      navigateTab(item.id);
                       setMobileMenuOpen(false);
                     }}
                     className={`flex min-h-11 items-center gap-2 rounded-[10px] px-3 text-sm font-medium ${
@@ -278,6 +402,25 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
                   </button>
                 );
               })}
+
+              {canAccessAdmin && (
+                <button
+                  type="button"
+                  data-testid="mobile-nav-admin-panel"
+                  onClick={() => {
+                    navigateTab('admin');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`col-span-2 flex min-h-11 items-center justify-center gap-2 rounded-[10px] border px-3 text-sm font-medium ${
+                    effectiveTab === 'admin'
+                      ? 'border-red-600 bg-red-600 text-white'
+                      : 'border-red-200 bg-red-50 text-red-700'
+                  }`}
+                >
+                  <ShieldAlert className="size-4" strokeWidth={1.6} aria-hidden="true" />
+                  <span>{t('navAdmin')}</span>
+                </button>
+              )}
             </div>
           </nav>
         )}
@@ -285,26 +428,37 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
 
       {/* Main Content */}
       <main id="pulso-main" className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {tab === 'monitor' && (
-          <MonitorView profile={profile} onSaveMeasurement={handleSaveMeasurement} />
+        {effectiveTab === 'monitor' && (
+          <MonitorView
+            profile={profile}
+            onSaveMeasurement={handleSaveMeasurement}
+            onUploadDiagnosticFrame={handleUploadDiagnosticFrame}
+            onRequestConsent={() => setConsentPromptOpen(true)}
+          />
         )}
-        {tab === 'reports' && (
+        {effectiveTab === 'reports' && (
           <ReportsView
             profile={profile}
             measurements={measurements}
             loading={loadingMeasurements}
             onDeleteMeasurement={handleDeleteMeasurement}
             onClearAll={handleClearAll}
-            onGoToMonitor={() => setTab('monitor')}
+            onGoToMonitor={() => navigateTab('monitor')}
           />
         )}
-        {tab === 'guide' && <HowItWorksView />}
-        {tab === 'settings' && (
+        {effectiveTab === 'guide' && <HowItWorksView />}
+        {effectiveTab === 'settings' && (
           <SettingsView
             profile={profile}
             onUpdateProfile={handleSaveProfile}
             onChangeLanguage={handleChangeLanguage}
             onOpenTerms={onOpenTerms}
+          />
+        )}
+        {effectiveTab === 'admin' && canAccessAdmin && (
+          <AdminPanelView
+            loadSessions={handleLoadAdminSessions}
+            onBackToMonitor={() => navigateTab('monitor')}
           />
         )}
       </main>
@@ -313,12 +467,35 @@ function AuthenticatedWorkspace({ onOpenTerms }: { onOpenTerms: () => void }) {
 }
 
 export default function App() {
+  const [pathname, setPathname] = useState(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/',
+  );
   const [termsOpen, setTermsOpen] = useState(() => {
     if (typeof window !== 'undefined') {
       return window.location.pathname === '/terms';
     }
     return false;
   });
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleNavigatePath = useCallback((nextPath: string, replace = false) => {
+    if (typeof window === 'undefined') return;
+    if (window.location.pathname !== nextPath) {
+      if (replace) {
+        window.history.replaceState(null, '', nextPath);
+      } else {
+        window.history.pushState(null, '', nextPath);
+      }
+    }
+    setPathname(nextPath);
+  }, []);
 
   return (
     <>
@@ -337,7 +514,11 @@ export default function App() {
         </Show>
 
         <Show when="signed-in">
-          <AuthenticatedWorkspace onOpenTerms={() => setTermsOpen(true)} />
+          <AuthenticatedWorkspace
+            pathname={pathname}
+            onNavigatePath={handleNavigatePath}
+            onOpenTerms={() => setTermsOpen(true)}
+          />
         </Show>
       </ClerkLoaded>
 

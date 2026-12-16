@@ -8,6 +8,7 @@ import type { SaveProfileInput } from '../../lib/api/pulsoApi';
 interface OnboardingGateProps {
   defaultName: string;
   email: string | null;
+  consentAlreadyAccepted?: boolean;
   onSubmit: (input: SaveProfileInput) => Promise<UserProfile>;
   onOpenTerms: () => void;
 }
@@ -15,6 +16,7 @@ interface OnboardingGateProps {
 export function OnboardingGate({
   defaultName,
   email,
+  consentAlreadyAccepted = false,
   onSubmit,
   onOpenTerms,
 }: OnboardingGateProps) {
@@ -22,7 +24,7 @@ export function OnboardingGate({
   const [fullName, setFullName] = useState(defaultName);
   const [age, setAge] = useState('25');
   const [gender, setGender] = useState<GenderOption>('prefer_not_to_say');
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(consentAlreadyAccepted);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -148,26 +150,42 @@ export function OnboardingGate({
             </select>
           </div>
 
-          <div className="rounded-xl border border-red-200 bg-red-50/50 p-4">
-            <label className="flex items-start gap-3">
-              <input
-                type="checkbox"
-                checked={acceptedTerms}
-                onChange={(e) => setAcceptedTerms(e.target.checked)}
-                className="mt-0.5 size-5 shrink-0 rounded border-slate-300 accent-red-600"
-              />
-              <span className="text-sm leading-snug text-slate-700">
-                {t('termsCheckboxLabel')}{' '}
-                <button
-                  type="button"
-                  onClick={onOpenTerms}
-                  className="font-medium text-red-700 underline decoration-red-300 underline-offset-2 hover:text-red-800"
-                >
-                  {t('termsReadLink')}
-                </button>
+          {!consentAlreadyAccepted ? (
+            <div className="rounded-xl border border-red-200 bg-red-50/50 p-4">
+              <label className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={acceptedTerms}
+                  onChange={(e) => setAcceptedTerms(e.target.checked)}
+                  className="mt-0.5 size-5 shrink-0 rounded border-slate-300 accent-red-600"
+                />
+                <span className="text-sm leading-snug text-slate-700">
+                  {t('termsCheckboxLabel')}{' '}
+                  <button
+                    type="button"
+                    onClick={onOpenTerms}
+                    className="font-medium text-red-700 underline decoration-red-300 underline-offset-2 hover:text-red-800"
+                  >
+                    {t('termsReadLink')}
+                  </button>
+                </span>
+              </label>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900">
+              <span className="flex items-center gap-2 font-medium">
+                <ShieldCheck className="size-4 shrink-0 text-emerald-700" strokeWidth={1.75} aria-hidden="true" />
+                <span>{t('consentCheckboxText')}</span>
               </span>
-            </label>
-          </div>
+              <button
+                type="button"
+                onClick={onOpenTerms}
+                className="shrink-0 font-medium text-emerald-800 underline underline-offset-2"
+              >
+                {t('navTerms')}
+              </button>
+            </div>
+          )}
 
           {error && (
             <div

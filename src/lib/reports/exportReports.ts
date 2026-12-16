@@ -166,7 +166,7 @@ function drawPdfHeader(doc: jsPDF, title: string, subtitle: string, profile: Use
   doc.setTextColor(55, 65, 81);
   doc.text(
     pdfSafeText(
-      `Patient / User: ${profile.full_name}   |   Age: ${profile.age} yrs   |   Gender: ${profile.gender}`,
+      `Patient / User: ${profile.full_name ?? 'User'}   |   Age: ${profile.age ?? '--'} yrs   |   Gender: ${profile.gender ?? '--'}`,
     ),
     19,
     53,

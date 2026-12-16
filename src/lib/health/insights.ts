@@ -21,8 +21,9 @@ export function generateMeasurementSuggestions(
   profile: Pick<UserProfile, 'age' | 'gender'>,
 ): SuggestionItem[] {
   const suggestions: SuggestionItem[] = [];
-  const maxHr = Math.max(110, 220 - profile.age);
-  const elevatedThreshold = profile.age < 15 ? 105 : 95;
+  const age = profile.age ?? 30;
+  const maxHr = Math.max(110, 220 - age);
+  const elevatedThreshold = age < 15 ? 105 : 95;
   const lowThreshold = 52;
 
   if (input.bpm > elevatedThreshold) {
@@ -47,13 +48,13 @@ export function generateMeasurementSuggestions(
       severity: 'optimal',
       titleKey: 'sugg_hr_optimal_title',
       bodyKey: 'sugg_hr_optimal_body',
-      params: { bpm: Math.round(input.bpm), age: profile.age },
+      params: { bpm: Math.round(input.bpm), age },
     });
   }
 
   if (input.hrvRmssd !== null) {
-    const hrvLowCutoff = profile.age > 55 ? 18 : 24;
-    const hrvGoodCutoff = profile.age > 55 ? 32 : 42;
+    const hrvLowCutoff = age > 55 ? 18 : 24;
+    const hrvGoodCutoff = age > 55 ? 32 : 42;
     if (input.hrvRmssd >= hrvGoodCutoff) {
       suggestions.push({
         id: 'hrv_strong',
