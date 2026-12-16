@@ -26,9 +26,11 @@ jobs:
       - run: npm ci
       - run: npm run build
         env:
+          VITE_BASE_PATH: /pulso/
           VITE_CLERK_PUBLISHABLE_KEY: pk_test_Z2l2aW5nLWNvcmdpLTQ4MTkuY2xlcmsuYWNjb3VudHMuZGV2JA
           VITE_SUPABASE_URL: https://qjmtuhnhrrdzshzkaowi.supabase.co
           VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_CtjzztATj7dYSvOhhMMk5w_LKt7DOhq
+      - run: cp dist/index.html dist/404.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

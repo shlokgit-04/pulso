@@ -44,8 +44,25 @@ import {
 
 type ActiveTab = 'monitor' | 'reports' | 'guide' | 'settings' | 'admin';
 
+const BASE_PREFIX = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
+
+function stripBasePath(pathname: string): string {
+  if (BASE_PREFIX && pathname.startsWith(BASE_PREFIX)) {
+    const rest = pathname.slice(BASE_PREFIX.length);
+    return rest || '/';
+  }
+  return pathname || '/';
+}
+
+function withBasePath(routePath: string): string {
+  const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`;
+  if (!BASE_PREFIX) return normalized;
+  return normalized === '/' ? `${BASE_PREFIX}/` : `${BASE_PREFIX}${normalized}`;
+}
+
 function isAdminPath(pathname: string): boolean {
-  return pathname === '/admin' || pathname.startsWith('/admin/');
+  const clean = stripBasePath(pathname);
+  return clean === '/admin' || clean.startsWith('/admin/');
 }
 
 function AuthenticatedWorkspace({
@@ -468,18 +485,18 @@ function AuthenticatedWorkspace({
 
 export default function App() {
   const [pathname, setPathname] = useState(() =>
-    typeof window !== 'undefined' ? window.location.pathname : '/',
+    typeof window !== 'undefined' ? stripBasePath(window.location.pathname) : '/',
   );
   const [termsOpen, setTermsOpen] = useState(() => {
     if (typeof window !== 'undefined') {
-      return window.location.pathname === '/terms';
+      return stripBasePath(window.location.pathname) === '/terms';
     }
     return false;
   });
 
   useEffect(() => {
     const onPopState = () => {
-      setPathname(window.location.pathname);
+      setPathname(stripBasePath(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -487,14 +504,16 @@ export default function App() {
 
   const handleNavigatePath = useCallback((nextPath: string, replace = false) => {
     if (typeof window === 'undefined') return;
-    if (window.location.pathname !== nextPath) {
+    const cleanNext = stripBasePath(nextPath);
+    const fullTarget = withBasePath(cleanNext);
+    if (window.location.pathname !== fullTarget) {
       if (replace) {
-        window.history.replaceState(null, '', nextPath);
+        window.history.replaceState(null, '', fullTarget);
       } else {
-        window.history.pushState(null, '', nextPath);
+        window.history.pushState(null, '', fullTarget);
       }
     }
-    setPathname(nextPath);
+    setPathname(cleanNext);
   }, []);
 
   return (
