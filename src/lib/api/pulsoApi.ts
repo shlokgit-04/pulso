@@ -1,7 +1,9 @@
+import type { BpSource } from '../health/bpEstimator';
 import type {
   AdminDashboardData,
   GenderOption,
   LanguageCode,
+  LiveTelehealthSession,
   MeasurementMode,
   MeasurementRecord,
   BpmSeriesPoint,
@@ -26,6 +28,9 @@ export interface SaveMeasurementInput {
   session_id?: string;
   mode: MeasurementMode;
   bpm: number;
+  estimated_systolic?: number | null;
+  estimated_diastolic?: number | null;
+  bp_source?: BpSource | null;
   hrv_rmssd: number | null;
   hrv_sdnn: number | null;
   respiratory_rate: number | null;
@@ -53,7 +58,33 @@ export interface UploadDiagnosticFrameInput {
   frameBlob: Blob;
 }
 
-type TokenGetter = () => Promise<string | null>;
+export interface LiveHeartbeatInput {
+  session_id: string;
+  mode: MeasurementMode;
+  live_bpm: number | null;
+  estimated_systolic: number | null;
+  estimated_diastolic: number | null;
+  bp_source: BpSource;
+  signal_quality: number;
+  started_at: string;
+}
+
+export interface PatientWatchState {
+  watch_id: string;
+  status: 'requested' | 'offering' | 'connected' | 'closed';
+  answer_sdp: RTCSessionDescriptionInit | null;
+  admin_ice: RTCIceCandidateInit[];
+}
+
+export interface AdminWatchState {
+  watch_id: string;
+  session_id: string;
+  status: 'requested' | 'offering' | 'connected' | 'closed';
+  offer_sdp: RTCSessionDescriptionInit | null;
+  patient_ice: RTCIceCandidateInit[];
+}
+
+export type TokenGetter = () => Promise<string | null>;
 
 async function requestJson<T>(
   path: string,
@@ -143,6 +174,52 @@ export const pulsoApi = {
     return data.profile;
   },
 
+  async sendLiveHeartbeat(
+    getToken: TokenGetter,
+    input: LiveHeartbeatInput,
+  ): Promise<{ watches: PatientWatchState[] }> {
+    const data = await requestJson<{ ok: boolean; watches?: PatientWatchState[] }>(
+      '/live/heartbeat',
+      getToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+    return { watches: data.watches ?? [] };
+  },
+
+  async stopLiveSession(getToken: TokenGetter, sessionId?: string): Promise<void> {
+    await requestJson<{ stopped: boolean }>('/live/stop', getToken, {
+      method: 'POST',
+      keepalive: true,
+      body: JSON.stringify({ session_id: sessionId ?? null }),
+    }).catch(() => {});
+  },
+
+  async getPatientWebRtcSignal(getToken: TokenGetter, watchId: string): Promise<PatientWatchState> {
+    const data = await requestJson<{ watch: PatientWatchState }>(
+      `/live/webrtc/signal?watch_id=${encodeURIComponent(watchId)}`,
+      getToken,
+      { method: 'GET' },
+    );
+    return data.watch;
+  },
+
+  async postPatientWebRtcSignal(
+    getToken: TokenGetter,
+    input: {
+      watch_id: string;
+      offer_sdp?: RTCSessionDescriptionInit;
+      ice_candidates?: RTCIceCandidateInit[];
+    },
+  ): Promise<void> {
+    await requestJson<{ ok: boolean }>('/live/webrtc/signal', getToken, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
   async listMeasurements(
     getToken: TokenGetter,
     params?: { from?: string; to?: string; limit?: number },
@@ -215,6 +292,47 @@ export const pulsoApi = {
   async getAdminSessions(getToken: TokenGetter): Promise<AdminDashboardData> {
     return await requestJson<AdminDashboardData>('/admin/sessions', getToken, {
       method: 'GET',
+    });
+  },
+
+  async getAdminLiveSessions(getToken: TokenGetter): Promise<LiveTelehealthSession[]> {
+    const data = await requestJson<{ live_sessions: LiveTelehealthSession[] }>(
+      '/admin/live',
+      getToken,
+      { method: 'GET' },
+    );
+    return data.live_sessions ?? [];
+  },
+
+  async requestAdminWatch(getToken: TokenGetter, sessionId: string): Promise<AdminWatchState> {
+    const data = await requestJson<{ watch: AdminWatchState }>('/admin/webrtc/watch', getToken, {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    return data.watch;
+  },
+
+  async getAdminWebRtcSignal(getToken: TokenGetter, watchId: string): Promise<AdminWatchState> {
+    const data = await requestJson<{ watch: AdminWatchState }>(
+      `/admin/webrtc/signal?watch_id=${encodeURIComponent(watchId)}`,
+      getToken,
+      { method: 'GET' },
+    );
+    return data.watch;
+  },
+
+  async postAdminWebRtcSignal(
+    getToken: TokenGetter,
+    input: {
+      watch_id: string;
+      answer_sdp?: RTCSessionDescriptionInit;
+      ice_candidates?: RTCIceCandidateInit[];
+      close?: boolean;
+    },
+  ): Promise<void> {
+    await requestJson<{ ok: boolean }>('/admin/webrtc/signal', getToken, {
+      method: 'POST',
+      body: JSON.stringify(input),
     });
   },
 };

@@ -19,12 +19,16 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../../i18n/I18nContext';
 import type { TranslationDict } from '../../i18n/translations';
+import { pulsoApi, type SaveMeasurementInput, type TokenGetter, type UploadDiagnosticFrameInput } from '../../lib/api/pulsoApi';
+import { estimateOpticalBpTrend, type BpEstimateResult } from '../../lib/health/bpEstimator';
 import { generateMeasurementSuggestions } from '../../lib/health/insights';
 import { CameraPpgController, type CameraCapabilitiesInfo } from '../../lib/ppg/cameraController';
 import { captureVideoFrameAsJpegBlob } from '../../lib/ppg/frameCapture';
 import { playPulseBeep } from '../../lib/ppg/pulseAudio';
 import { PpgAnalyzer } from '../../lib/ppg/signalProcessor';
 import { DEFAULT_TORCH_LIMIT_SECONDS, TorchSafetyCoordinator } from '../../lib/ppg/torchSafety';
+import { joinLiveVitalsRoom, type LiveRoomHandle } from '../../lib/realtime/liveVitalsRoom';
+import { PatientWebRtcBroadcaster } from '../../lib/realtime/webrtcManager';
 import {
   buildDiagnosticsCsv,
   buildSessionSummaryCsv,
@@ -38,7 +42,6 @@ import type {
   SignalQualityState,
   UserProfile,
 } from '../../types/pulso';
-import type { SaveMeasurementInput, UploadDiagnosticFrameInput } from '../../lib/api/pulsoApi';
 import { HeartRateTrendChart } from '../charts/HeartRateTrendChart';
 import { PulseWaveformCanvas } from '../charts/PulseWaveformCanvas';
 import { RgbChannelsChart } from '../charts/RgbChannelsChart';
@@ -47,6 +50,7 @@ interface MonitorViewProps {
   profile: UserProfile;
   onSaveMeasurement: (input: SaveMeasurementInput) => Promise<MeasurementRecord>;
   onUploadDiagnosticFrame?: (input: UploadDiagnosticFrameInput) => Promise<void>;
+  getToken?: TokenGetter;
   onRequestConsent?: () => void;
 }
 
@@ -81,6 +85,7 @@ export function MonitorView({
   profile,
   onSaveMeasurement,
   onUploadDiagnosticFrame,
+  getToken,
   onRequestConsent,
 }: MonitorViewProps) {
   const { t } = useI18n();
@@ -88,6 +93,8 @@ export function MonitorView({
   const [torchWithCamera, setTorchWithCamera] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [recordDiagnostics, setRecordDiagnostics] = useState(false);
+  const [manualSys, setManualSys] = useState('');
+  const [manualDia, setManualDia] = useState('');
   const [isMeasuring, setIsMeasuring] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [torchRemainingSec, setTorchRemainingSec] = useState(DEFAULT_TORCH_LIMIT_SECONDS);
@@ -109,16 +116,91 @@ export function MonitorView({
   const torchCoordRef = useRef<TorchSafetyCoordinator | null>(null);
   const timerRef = useRef<number | null>(null);
   const snapshotIntervalRef = useRef<number | null>(null);
+  const heartbeatIntervalRef = useRef<number | null>(null);
+  const roomRef = useRef<LiveRoomHandle | null>(null);
+  const webrtcRef = useRef<PatientWebRtcBroadcaster | null>(null);
+  const getTokenRef = useRef<TokenGetter | undefined>(getToken);
   const activeSessionIdRef = useRef<string | null>(null);
+  const sessionStartedAtRef = useRef<string | null>(null);
   const activeModeRef = useRef<MeasurementMode>('fingertip');
   const captureGenerationRef = useRef(0);
   const latestMetricsRef = useRef<PpgLiveMetrics>(INITIAL_METRICS);
+  const bpRef = useRef<BpEstimateResult | null>(null);
   const lastBeepedBeatRef = useRef<number | null>(null);
   const elapsedRef = useRef(0);
   const torchUsedRef = useRef(false);
   const isMeasuringRef = useRef(false);
   const completedReportRef = useRef<HTMLElement | null>(null);
   const stopHandlerRef = useRef<(reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
+
+  const activeBp = useMemo<BpEstimateResult | null>(() => {
+    const sysNum = Number(manualSys);
+    const diaNum = Number(manualDia);
+    if (
+      manualSys.trim() !== '' &&
+      manualDia.trim() !== '' &&
+      Number.isInteger(sysNum) &&
+      Number.isInteger(diaNum) &&
+      sysNum >= 60 &&
+      sysNum <= 240 &&
+      diaNum >= 40 &&
+      diaNum <= 150 &&
+      sysNum > diaNum
+    ) {
+      return {
+        systolic: sysNum,
+        diastolic: diaNum,
+        source: 'self_reported',
+        formatted: `${sysNum}/${diaNum} mmHg`,
+      };
+    }
+    return estimateOpticalBpTrend({
+      bpm: metrics.bpm,
+      hrvRmssd: metrics.hrvRmssd,
+      stressIndex: metrics.stressIndex,
+      perfusionIndex: metrics.perfusionIndex,
+      age: profile.age,
+    });
+  }, [
+    manualDia,
+    manualSys,
+    metrics.bpm,
+    metrics.hrvRmssd,
+    metrics.perfusionIndex,
+    metrics.stressIndex,
+    profile.age,
+  ]);
+
+  useEffect(() => {
+    bpRef.current = activeBp;
+  }, [activeBp]);
+
+  const stopLiveBroadcast = useCallback((notifyServer: boolean) => {
+    if (heartbeatIntervalRef.current !== null) {
+      window.clearInterval(heartbeatIntervalRef.current);
+      heartbeatIntervalRef.current = null;
+    }
+    if (webrtcRef.current) {
+      webrtcRef.current.stopAll();
+      webrtcRef.current = null;
+    }
+    const endingSid = activeSessionIdRef.current;
+    if (roomRef.current) {
+      const room = roomRef.current;
+      roomRef.current = null;
+      if (endingSid) {
+        void room.notify({ type: 'session-ended', session_id: endingSid });
+      }
+      void room.close();
+    }
+    if (notifyServer && endingSid && getTokenRef.current) {
+      void pulsoApi.stopLiveSession(getTokenRef.current, endingSid);
+    }
+  }, []);
 
   const stopTimers = useCallback(() => {
     captureGenerationRef.current += 1;
@@ -130,7 +212,8 @@ export function MonitorView({
       window.clearInterval(snapshotIntervalRef.current);
       snapshotIntervalRef.current = null;
     }
-  }, []);
+    stopLiveBroadcast(true);
+  }, [stopLiveBroadcast]);
 
   const stopCameraAndFinalize = useCallback(
     async (reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => {
@@ -161,10 +244,14 @@ export function MonitorView({
           profile,
         );
 
+        const bpAtFinish = bpRef.current;
         const payload: SaveMeasurementInput = {
           session_id: currentSessionId ?? undefined,
           mode,
           bpm: summary.bpm,
+          estimated_systolic: bpAtFinish?.systolic ?? null,
+          estimated_diastolic: bpAtFinish?.diastolic ?? null,
+          bp_source: bpAtFinish?.source ?? null,
           hrv_rmssd: summary.hrvRmssd,
           hrv_sdnn: summary.hrvSdnn,
           respiratory_rate: summary.respiratoryRate,
@@ -228,10 +315,17 @@ export function MonitorView({
         void stopHandlerRef.current('manual');
       }
     };
+    const handlePageHide = () => {
+      if (isMeasuringRef.current) {
+        void stopHandlerRef.current('unmount');
+      }
+    };
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
       stopTimers();
       cameraRef.current?.stop();
       torchCoordRef.current?.dispose();
@@ -316,6 +410,86 @@ export function MonitorView({
       setCameraInfo(capInfo);
       isMeasuringRef.current = true;
       setIsMeasuring(true);
+
+      const startedAtIso = new Date().toISOString();
+      sessionStartedAtRef.current = startedAtIso;
+
+      const tokenGetter = getTokenRef.current;
+      const activeStream = cameraRef.current.getStream();
+      let roomHandle: LiveRoomHandle | null = null;
+
+      if (tokenGetter) {
+        roomHandle = joinLiveVitalsRoom({
+          presenceKey: sessionId,
+          initialPresence: {
+            session_id: sessionId,
+            mode,
+            active: true,
+            started_at: startedAtIso,
+          },
+          onBroadcast: (msg) => {
+            if (msg.session_id !== activeSessionIdRef.current) return;
+            if (msg.type === 'watch-ping') {
+              void pushLiveHeartbeat();
+            } else if (msg.type === 'webrtc-signal' && msg.watch_id) {
+              void webrtcRef.current?.refreshSignal(msg.watch_id);
+            }
+          },
+        });
+        roomRef.current = roomHandle;
+
+        if (activeStream) {
+          webrtcRef.current = new PatientWebRtcBroadcaster({
+            sessionId,
+            stream: activeStream,
+            getToken: tokenGetter,
+            room: roomHandle,
+          });
+        }
+      }
+
+      const pushLiveHeartbeat = async () => {
+        const getter = getTokenRef.current;
+        if (
+          !getter ||
+          generation !== captureGenerationRef.current ||
+          !isMeasuringRef.current ||
+          !profile.terms_accepted ||
+          !activeSessionIdRef.current ||
+          !sessionStartedAtRef.current
+        ) {
+          return;
+        }
+        const currMetrics = latestMetricsRef.current;
+        const currBp = bpRef.current;
+        try {
+          const res = await pulsoApi.sendLiveHeartbeat(getter, {
+            session_id: activeSessionIdRef.current,
+            mode: activeModeRef.current,
+            live_bpm: currMetrics.bpm,
+            estimated_systolic: currBp?.systolic ?? null,
+            estimated_diastolic: currBp?.diastolic ?? null,
+            bp_source: currBp?.source ?? 'estimated',
+            signal_quality: currMetrics.signalQuality,
+            started_at: sessionStartedAtRef.current,
+          });
+          if (generation !== captureGenerationRef.current || !isMeasuringRef.current) return;
+          await roomRef.current?.notify({
+            type: 'telemetry-tick',
+            session_id: activeSessionIdRef.current,
+          });
+          await webrtcRef.current?.syncWatches(res.watches);
+        } catch {
+          // Keep local heart rate running smoothly on transient telemetry errors
+        }
+      };
+
+      if (tokenGetter) {
+        void pushLiveHeartbeat();
+        heartbeatIntervalRef.current = window.setInterval(() => {
+          void pushLiveHeartbeat();
+        }, 2000);
+      }
 
       const startedAt = Date.now();
       timerRef.current = window.setInterval(() => {
@@ -773,7 +947,17 @@ export function MonitorView({
                 value={metrics.rhythmRegularity !== null ? `${metrics.rhythmRegularity}` : '---'}
                 unit={t('unitPct')}
               />
+              <MetricTile
+                label={activeBp?.source === 'self_reported' ? t('bpSelfReportedBadge') : t('metricBpTrend')}
+                value={activeBp ? `${activeBp.systolic}/${activeBp.diastolic}` : '---'}
+                unit="mmHg"
+              />
             </div>
+            {activeBp && (
+              <p className="mt-2.5 text-[11px] text-slate-500">
+                {activeBp.source === 'self_reported' ? t('bpSelfReportedBadge') : t('bpDisclaimerShort')}
+              </p>
+            )}
           </section>
 
           {/* Live Heart Rate Trend & Raw RGB Row (Immediately below Pulse Waveform on mobile!) */}
@@ -981,6 +1165,47 @@ export function MonitorView({
               </div>
             </div>
 
+            {/* Optional Self-Reported Cuff BP (mmHg) */}
+            <div className="mt-4 border-t border-slate-100 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">{t('bpOptionalHeading')}</span>
+                {(manualSys || manualDia) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualSys('');
+                      setManualDia('');
+                    }}
+                    className="text-[11px] font-medium text-red-700 hover:underline"
+                  >
+                    {t('bpClearButton')}
+                  </button>
+                )}
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  min={60}
+                  max={240}
+                  value={manualSys}
+                  aria-label={t('bpSystolicPlaceholder')}
+                  placeholder={t('bpSystolicPlaceholder')}
+                  onChange={(e) => setManualSys(e.target.value)}
+                  className="min-h-9 w-full rounded-[8px] border border-slate-300 bg-white px-2.5 text-xs text-slate-900 tabular-nums focus:border-red-600 focus:outline-none"
+                />
+                <input
+                  type="number"
+                  min={40}
+                  max={150}
+                  value={manualDia}
+                  aria-label={t('bpDiastolicPlaceholder')}
+                  placeholder={t('bpDiastolicPlaceholder')}
+                  onChange={(e) => setManualDia(e.target.value)}
+                  className="min-h-9 w-full rounded-[8px] border border-slate-300 bg-white px-2.5 text-xs text-slate-900 tabular-nums focus:border-red-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
             {/* Diagnostic Recording Checkbox */}
             <div className="mt-4 border-t border-slate-100 pt-3">
               <label className="flex items-center gap-2 text-xs text-slate-600">
@@ -1161,6 +1386,17 @@ export function MonitorView({
                     value={`${completedScan.signal_quality}`}
                     unit={t('unitPct')}
                   />
+                  {completedScan.estimated_systolic && completedScan.estimated_diastolic && (
+                    <MetricTile
+                      label={
+                        completedScan.bp_source === 'self_reported'
+                          ? t('bpSelfReportedBadge')
+                          : t('metricBpTrend')
+                      }
+                      value={`${completedScan.estimated_systolic}/${completedScan.estimated_diastolic}`}
+                      unit="mmHg"
+                    />
+                  )}
                 </div>
 
                 <div>

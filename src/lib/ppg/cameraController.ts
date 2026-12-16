@@ -179,6 +179,10 @@ export class CameraPpgController {
     return capInfo;
   }
 
+  public getStream(): MediaStream | null {
+    return this.stream;
+  }
+
   public async setTorch(enabled: boolean): Promise<boolean> {
     if (!this.track || !this.torchSupported || typeof this.track.applyConstraints !== 'function') {
       this.torchActive = false;

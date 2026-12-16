@@ -23,7 +23,7 @@ const mockAdminData: AdminDashboardData = {
       preferred_language: 'en',
       terms_accepted: true,
       accepted_terms_at: '2026-12-16T08:00:00Z',
-      terms_version: '2.0',
+      terms_version: '2.1',
     },
     {
       user_id: 'u2',
@@ -34,7 +34,25 @@ const mockAdminData: AdminDashboardData = {
       preferred_language: 'en',
       terms_accepted: true,
       accepted_terms_at: '2026-12-16T08:10:00Z',
-      terms_version: '2.0',
+      terms_version: '2.1',
+    },
+  ],
+  live_sessions: [
+    {
+      session_id: 'sess-live-1',
+      user_id: 'u1',
+      user_email: 'elder1@hospital.org',
+      user_name: 'Ramesh Rao',
+      user_age: 74,
+      user_gender: 'male',
+      mode: 'fingertip',
+      live_bpm: 74,
+      estimated_systolic: 128,
+      estimated_diastolic: 81,
+      bp_source: 'estimated',
+      signal_quality: 92,
+      started_at: '2026-12-16T09:00:00Z',
+      last_heartbeat_at: '2026-12-16T09:00:04Z',
     },
   ],
   sessions: [
@@ -129,8 +147,14 @@ describe('AdminPanelView', () => {
     });
 
     expect(screen.getByText('shlokvane04@gmail.com', { exact: false })).toBeInTheDocument();
+    expect(screen.getByTestId('live-active-cameras-section')).toBeInTheDocument();
+    expect(screen.getByTestId('live-camera-card-sess-live-1')).toBeInTheDocument();
+    const liveVideo = screen.getByTestId('admin-live-video');
+    expect(liveVideo).toHaveAttribute('autoplay');
+    expect(liveVideo).toHaveAttribute('playsinline');
+    expect(screen.getByText(/Est\. 128\/81 mmHg/i)).toBeInTheDocument();
     expect(screen.getAllByText('Ramesh Rao').length).toBeGreaterThan(0);
-    expect(screen.getByText('elder1@hospital.org')).toBeInTheDocument();
+    expect(screen.getAllByText('elder1@hospital.org').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Meera Patel').length).toBeGreaterThan(0);
 
     // Filter by Meera

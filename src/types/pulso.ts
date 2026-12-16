@@ -94,6 +94,9 @@ export interface MeasurementRecord {
   measured_at: string;
   mode: MeasurementMode;
   bpm: number;
+  estimated_systolic?: number | null;
+  estimated_diastolic?: number | null;
+  bp_source?: 'estimated' | 'self_reported' | null;
   hrv_rmssd: number | null;
   hrv_sdnn: number | null;
   respiratory_rate: number | null;
@@ -128,6 +131,23 @@ export interface DiagnosticSnapshotRecord {
   image_url: string | null;
 }
 
+export interface LiveTelehealthSession {
+  session_id: string;
+  user_id: string;
+  user_email: string | null;
+  user_name: string | null;
+  user_age: number | null;
+  user_gender: GenderOption | null;
+  mode: MeasurementMode;
+  live_bpm: number | null;
+  estimated_systolic: number | null;
+  estimated_diastolic: number | null;
+  bp_source: 'estimated' | 'self_reported';
+  signal_quality: number;
+  started_at: string;
+  last_heartbeat_at: string;
+}
+
 export interface AdminSessionRecord {
   session_key: string;
   session_id: string | null;
@@ -141,6 +161,9 @@ export interface AdminSessionRecord {
   timestamp: string;
   mode: MeasurementMode;
   bpm: number | null;
+  estimated_systolic?: number | null;
+  estimated_diastolic?: number | null;
+  bp_source?: 'estimated' | 'self_reported' | null;
   hrv_rmssd: number | null;
   hrv_sdnn: number | null;
   respiratory_rate: number | null;
@@ -164,6 +187,7 @@ export interface AdminDashboardData {
     total_snapshots: number;
   };
   users: UserProfile[];
+  live_sessions: LiveTelehealthSession[];
   sessions: AdminSessionRecord[];
 }
 

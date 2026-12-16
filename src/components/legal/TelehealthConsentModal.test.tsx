@@ -15,7 +15,7 @@ describe('TelehealthConsentModal', () => {
     );
 
     expect(
-      screen.getByText(/capturing periodic camera frames every 10 seconds during active/i),
+      screen.getByText(/streaming your live camera feed and real-time heart rate\/vital telemetry/i),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Accept & Continue/i }));

@@ -450,6 +450,7 @@ function AuthenticatedWorkspace({
             profile={profile}
             onSaveMeasurement={handleSaveMeasurement}
             onUploadDiagnosticFrame={handleUploadDiagnosticFrame}
+            getToken={() => getTokenRef.current()}
             onRequestConsent={() => setConsentPromptOpen(true)}
           />
         )}
@@ -475,6 +476,7 @@ function AuthenticatedWorkspace({
         {effectiveTab === 'admin' && canAccessAdmin && (
           <AdminPanelView
             loadSessions={handleLoadAdminSessions}
+            getToken={() => getTokenRef.current()}
             onBackToMonitor={() => navigateTab('monitor')}
           />
         )}

@@ -5,13 +5,14 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 const CLERK_ISSUER = "https://giving-corgi-4819.clerk.accounts.dev";
 const JWKS = createRemoteJWKSet(new URL(`${CLERK_ISSUER}/.well-known/jwks.json`));
 const ADMIN_EMAIL = "shlokvane04@gmail.com";
-const CURRENT_TERMS_VERSION = "2.0";
+const CURRENT_TERMS_VERSION = "2.1";
 const SNAPSHOT_BUCKET = "diagnostic-frames";
 const MAX_SNAPSHOT_BYTES = 1_500_000;
 
 const ALLOWED_GENDERS = new Set(["male", "female", "non_binary", "prefer_not_to_say"]);
 const ALLOWED_LANGUAGES = new Set(["en", "hi", "es", "fr", "de", "ar"]);
 const ALLOWED_MODES = new Set(["fingertip", "face"]);
+const ALLOWED_BP_SOURCES = new Set(["estimated", "self_reported"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface AuthIdentity {
@@ -85,6 +86,11 @@ function toBoundedNumber(val: unknown, min: number, max: number): number | null 
   return val;
 }
 
+function toBoundedInt(val: unknown, min: number, max: number): number | null {
+  const num = toBoundedNumber(val, min, max);
+  return num === null ? null : Math.round(num);
+}
+
 function parseOptionalFormNumber(raw: FormDataEntryValue | null, min: number, max: number): number | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
   const parsed = Number(raw);
@@ -93,6 +99,27 @@ function parseOptionalFormNumber(raw: FormDataEntryValue | null, min: number, ma
 
 function isJpegMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+function sanitizeSdp(raw: unknown, expectedType: "offer" | "answer"): { type: string; sdp: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.type !== expectedType || typeof rec.sdp !== "string" || rec.sdp.length < 10 || rec.sdp.length > 65535) {
+    return null;
+  }
+  return { type: expectedType, sdp: rec.sdp };
+}
+
+function sanitizeIceCandidate(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.candidate !== "string" || rec.candidate.length > 2048) return null;
+  return {
+    candidate: rec.candidate,
+    sdpMid: typeof rec.sdpMid === "string" ? rec.sdpMid.slice(0, 64) : null,
+    sdpMLineIndex: typeof rec.sdpMLineIndex === "number" && Number.isInteger(rec.sdpMLineIndex) ? rec.sdpMLineIndex : null,
+    usernameFragment: typeof rec.usernameFragment === "string" ? rec.usernameFragment.slice(0, 128) : null,
+  };
 }
 
 Deno.serve(async (req: Request) => {
@@ -257,9 +284,7 @@ Deno.serve(async (req: Request) => {
       }
 
       const nowIso = new Date().toISOString();
-      const acceptedTermsAt = existing?.terms_accepted
-        ? existing.accepted_terms_at
-        : nowIso;
+      const acceptedTermsAt = existing?.terms_accepted ? existing.accepted_terms_at : nowIso;
       const resolvedEmail = auth.email ?? existing?.email ?? bodyEmail;
 
       const { data, error } = await supabase
@@ -304,6 +329,210 @@ Deno.serve(async (req: Request) => {
 
       if (error) return json({ error: error.message }, 500, origin);
       return json({ profile: data ?? null }, 200, origin);
+    }
+
+    if (req.method === "POST" && route === "/live/heartbeat") {
+      const { data: profileRow, error: profileErr } = await supabase
+        .from("user_profiles")
+        .select("terms_accepted")
+        .eq("user_id", auth.userId)
+        .maybeSingle();
+
+      if (profileErr) return json({ error: profileErr.message }, 500, origin);
+      if (!profileRow?.terms_accepted) {
+        return json({ error: "Telehealth consent required for live telemetry" }, 403, origin);
+      }
+
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ error: "Invalid JSON body" }, 400, origin);
+      }
+
+      const sessionId = typeof body.session_id === "string" ? body.session_id : "";
+      const mode = typeof body.mode === "string" ? body.mode : "";
+      if (!UUID_RE.test(sessionId) || !ALLOWED_MODES.has(mode)) {
+        return json({ error: "Valid session_id and mode are required" }, 400, origin);
+      }
+
+      const { data: existingSession } = await supabase
+        .from("live_telehealth_sessions")
+        .select("user_id")
+        .eq("session_id", sessionId)
+        .maybeSingle();
+
+      if (existingSession && existingSession.user_id !== auth.userId) {
+        return json({ error: "Forbidden session ownership mismatch" }, 403, origin);
+      }
+
+      const liveBpm = toBoundedNumber(body.live_bpm, 30, 240);
+      const estimatedSystolic = toBoundedInt(body.estimated_systolic, 60, 240);
+      const estimatedDiastolic = toBoundedInt(body.estimated_diastolic, 40, 150);
+      const bpSource =
+        typeof body.bp_source === "string" && ALLOWED_BP_SOURCES.has(body.bp_source)
+          ? body.bp_source
+          : "estimated";
+      const signalQuality = toBoundedInt(body.signal_quality, 0, 100) ?? 0;
+      const startedAt =
+        typeof body.started_at === "string" && !Number.isNaN(Date.parse(body.started_at))
+          ? new Date(body.started_at).toISOString()
+          : new Date().toISOString();
+      const nowIso = new Date().toISOString();
+
+      const { error: upsertErr } = await supabase.from("live_telehealth_sessions").upsert(
+        {
+          session_id: sessionId,
+          user_id: auth.userId,
+          mode,
+          live_bpm: liveBpm !== null ? Number(liveBpm.toFixed(1)) : null,
+          estimated_systolic: estimatedSystolic,
+          estimated_diastolic: estimatedDiastolic,
+          bp_source: bpSource,
+          signal_quality: signalQuality,
+          started_at: startedAt,
+          last_heartbeat_at: nowIso,
+          is_active: true,
+        },
+        { onConflict: "session_id" },
+      );
+
+      if (upsertErr) return json({ error: upsertErr.message }, 500, origin);
+
+      const cutoffIso = new Date(Date.now() - 90_000).toISOString();
+      const { data: watches, error: watchErr } = await supabase
+        .from("webrtc_watches")
+        .select("watch_id, status, answer_sdp, admin_ice, updated_at")
+        .eq("session_id", sessionId)
+        .eq("patient_user_id", auth.userId)
+        .in("status", ["requested", "offering", "connected"])
+        .gte("updated_at", cutoffIso)
+        .order("updated_at", { ascending: false });
+
+      if (watchErr) return json({ error: watchErr.message }, 500, origin);
+      return json({ ok: true, watches: watches ?? [] }, 200, origin);
+    }
+
+    if (req.method === "POST" && route === "/live/stop") {
+      const body = await req.json().catch(() => null);
+      const sessionId =
+        body && typeof body === "object" && typeof body.session_id === "string" && UUID_RE.test(body.session_id)
+          ? body.session_id
+          : null;
+
+      if (sessionId) {
+        await supabase
+          .from("live_telehealth_sessions")
+          .update({ is_active: false, last_heartbeat_at: new Date().toISOString() })
+          .eq("session_id", sessionId)
+          .eq("user_id", auth.userId);
+
+        await supabase
+          .from("webrtc_watches")
+          .update({ status: "closed", updated_at: new Date().toISOString() })
+          .eq("session_id", sessionId)
+          .eq("patient_user_id", auth.userId);
+      } else {
+        await supabase
+          .from("live_telehealth_sessions")
+          .update({ is_active: false, last_heartbeat_at: new Date().toISOString() })
+          .eq("user_id", auth.userId)
+          .eq("is_active", true);
+
+        await supabase
+          .from("webrtc_watches")
+          .update({ status: "closed", updated_at: new Date().toISOString() })
+          .eq("patient_user_id", auth.userId)
+          .neq("status", "closed");
+      }
+
+      return json({ stopped: true }, 200, origin);
+    }
+
+    if (req.method === "GET" && route === "/live/webrtc/signal") {
+      const watchId = url.searchParams.get("watch_id") ?? "";
+      if (!UUID_RE.test(watchId)) {
+        return json({ error: "Valid watch_id is required" }, 400, origin);
+      }
+      const { data: watch, error } = await supabase
+        .from("webrtc_watches")
+        .select("watch_id, session_id, status, answer_sdp, admin_ice")
+        .eq("watch_id", watchId)
+        .eq("patient_user_id", auth.userId)
+        .maybeSingle();
+
+      if (error) return json({ error: error.message }, 500, origin);
+      if (!watch) return json({ error: "Watch session not found" }, 404, origin);
+      return json({ watch }, 200, origin);
+    }
+
+    if (req.method === "POST" && route === "/live/webrtc/signal") {
+      const { data: profileRow } = await supabase
+        .from("user_profiles")
+        .select("terms_accepted")
+        .eq("user_id", auth.userId)
+        .maybeSingle();
+
+      if (!profileRow?.terms_accepted) {
+        return json({ error: "Consent required before WebRTC streaming" }, 403, origin);
+      }
+
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ error: "Invalid JSON body" }, 400, origin);
+      }
+      const watchId = typeof body.watch_id === "string" ? body.watch_id : "";
+      if (!UUID_RE.test(watchId)) {
+        return json({ error: "Valid watch_id is required" }, 400, origin);
+      }
+
+      const { data: watch, error: wErr } = await supabase
+        .from("webrtc_watches")
+        .select("watch_id, session_id, patient_user_id, status, patient_ice")
+        .eq("watch_id", watchId)
+        .eq("patient_user_id", auth.userId)
+        .maybeSingle();
+
+      if (wErr) return json({ error: wErr.message }, 500, origin);
+      if (!watch || watch.status === "closed") {
+        return json({ error: "Active authorized watch request not found" }, 404, origin);
+      }
+
+      const { data: liveSess } = await supabase
+        .from("live_telehealth_sessions")
+        .select("is_active")
+        .eq("session_id", watch.session_id)
+        .eq("user_id", auth.userId)
+        .maybeSingle();
+
+      if (!liveSess?.is_active) {
+        return json({ error: "Measurement session is not active" }, 409, origin);
+      }
+
+      const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (body.offer_sdp !== undefined) {
+        const offer = sanitizeSdp(body.offer_sdp, "offer");
+        if (!offer) return json({ error: "Invalid offer SDP" }, 400, origin);
+        updates.offer_sdp = offer;
+        if (watch.status === "requested") {
+          updates.status = "offering";
+        }
+      }
+
+      if (Array.isArray(body.ice_candidates) && body.ice_candidates.length > 0) {
+        const existingIce = Array.isArray(watch.patient_ice) ? watch.patient_ice : [];
+        const sanitized = body.ice_candidates
+          .map(sanitizeIceCandidate)
+          .filter((c): c is Record<string, unknown> => c !== null);
+        updates.patient_ice = [...existingIce, ...sanitized].slice(-64);
+      }
+
+      const { error: updErr } = await supabase
+        .from("webrtc_watches")
+        .update(updates)
+        .eq("watch_id", watchId)
+        .eq("patient_user_id", auth.userId);
+
+      if (updErr) return json({ error: updErr.message }, 500, origin);
+      return json({ ok: true }, 200, origin);
     }
 
     if (req.method === "GET" && route === "/measurements") {
@@ -460,12 +689,22 @@ Deno.serve(async (req: Request) => {
           ? new Date(body.measured_at).toISOString()
           : new Date().toISOString();
 
+      const estimatedSystolic = toBoundedInt(body.estimated_systolic, 60, 240);
+      const estimatedDiastolic = toBoundedInt(body.estimated_diastolic, 40, 150);
+      const bpSource =
+        typeof body.bp_source === "string" && ALLOWED_BP_SOURCES.has(body.bp_source)
+          ? body.bp_source
+          : null;
+
       const payload = {
         user_id: auth.userId,
         session_id: sessionId,
         measured_at: measuredAt,
         mode,
         bpm: Number(bpm.toFixed(1)),
+        estimated_systolic: estimatedSystolic,
+        estimated_diastolic: estimatedDiastolic,
+        bp_source: bpSource,
         hrv_rmssd: toBoundedNumber(body.hrv_rmssd, 0, 500),
         hrv_sdnn: toBoundedNumber(body.hrv_sdnn, 0, 500),
         respiratory_rate: toBoundedNumber(body.respiratory_rate, 4, 60),
@@ -507,6 +746,18 @@ Deno.serve(async (req: Request) => {
           .eq("user_id", auth.userId)
           .eq("session_id", sessionId)
           .is("measurement_id", null);
+
+        await supabase
+          .from("live_telehealth_sessions")
+          .update({ is_active: false, last_heartbeat_at: new Date().toISOString() })
+          .eq("session_id", sessionId)
+          .eq("user_id", auth.userId);
+
+        await supabase
+          .from("webrtc_watches")
+          .update({ status: "closed", updated_at: new Date().toISOString() })
+          .eq("session_id", sessionId)
+          .eq("patient_user_id", auth.userId);
       }
 
       return json({ measurement: data }, 201, origin);
@@ -564,19 +815,184 @@ Deno.serve(async (req: Request) => {
       return json({ deleted: true }, 200, origin);
     }
 
+    if (req.method === "GET" && route === "/admin/live") {
+      if (!isVerifiedAdmin(auth)) {
+        return json({ error: "Forbidden: clinical administrator access only" }, 403, origin);
+      }
+
+      const freshCutoffIso = new Date(Date.now() - 12_000).toISOString();
+      const [liveRes, profilesRes] = await Promise.all([
+        supabase
+          .from("live_telehealth_sessions")
+          .select("*")
+          .eq("is_active", true)
+          .gte("last_heartbeat_at", freshCutoffIso)
+          .order("started_at", { ascending: false }),
+        supabase
+          .from("user_profiles")
+          .select("user_id, email, full_name, age, gender"),
+      ]);
+
+      if (liveRes.error) return json({ error: liveRes.error.message }, 500, origin);
+      if (profilesRes.error) return json({ error: profilesRes.error.message }, 500, origin);
+
+      const profileMap = new Map((profilesRes.data ?? []).map((p) => [p.user_id, p]));
+      const liveSessions = (liveRes.data ?? []).map((row) => {
+        const user = profileMap.get(row.user_id);
+        return {
+          session_id: row.session_id,
+          user_id: row.user_id,
+          user_email: user?.email ?? null,
+          user_name: user?.full_name ?? null,
+          user_age: user?.age ?? null,
+          user_gender: user?.gender ?? null,
+          mode: row.mode,
+          live_bpm: row.live_bpm !== null ? Number(row.live_bpm) : null,
+          estimated_systolic: row.estimated_systolic,
+          estimated_diastolic: row.estimated_diastolic,
+          bp_source: row.bp_source,
+          signal_quality: row.signal_quality,
+          started_at: row.started_at,
+          last_heartbeat_at: row.last_heartbeat_at,
+        };
+      });
+
+      return json({ live_sessions: liveSessions }, 200, origin);
+    }
+
+    if (req.method === "POST" && route === "/admin/webrtc/watch") {
+      if (!isVerifiedAdmin(auth)) {
+        return json({ error: "Forbidden: clinical administrator access only" }, 403, origin);
+      }
+      const body = await req.json().catch(() => null);
+      const sessionId = body && typeof body === "object" && typeof body.session_id === "string"
+        ? body.session_id
+        : "";
+      if (!UUID_RE.test(sessionId)) {
+        return json({ error: "Valid session_id is required" }, 400, origin);
+      }
+
+      const { data: liveSess, error: liveErr } = await supabase
+        .from("live_telehealth_sessions")
+        .select("session_id, user_id, is_active")
+        .eq("session_id", sessionId)
+        .maybeSingle();
+
+      if (liveErr) return json({ error: liveErr.message }, 500, origin);
+      if (!liveSess?.is_active) {
+        return json({ error: "Target user session is no longer live" }, 404, origin);
+      }
+
+      // Close prior watch sessions for this session/admin before issuing fresh WebRTC negotiation
+      await supabase
+        .from("webrtc_watches")
+        .update({ status: "closed", updated_at: new Date().toISOString() })
+        .eq("session_id", sessionId)
+        .eq("admin_user_id", auth.userId)
+        .neq("status", "closed");
+
+      const { data: created, error: createErr } = await supabase
+        .from("webrtc_watches")
+        .insert({
+          session_id: sessionId,
+          patient_user_id: liveSess.user_id,
+          admin_user_id: auth.userId,
+          status: "requested",
+        })
+        .select("watch_id, session_id, status, offer_sdp, patient_ice")
+        .single();
+
+      if (createErr) return json({ error: createErr.message }, 500, origin);
+      return json({ watch: created }, 201, origin);
+    }
+
+    if (req.method === "GET" && route === "/admin/webrtc/signal") {
+      if (!isVerifiedAdmin(auth)) {
+        return json({ error: "Forbidden: clinical administrator access only" }, 403, origin);
+      }
+      const watchId = url.searchParams.get("watch_id") ?? "";
+      if (!UUID_RE.test(watchId)) {
+        return json({ error: "Valid watch_id is required" }, 400, origin);
+      }
+
+      const { data: watch, error } = await supabase
+        .from("webrtc_watches")
+        .select("watch_id, session_id, status, offer_sdp, patient_ice")
+        .eq("watch_id", watchId)
+        .eq("admin_user_id", auth.userId)
+        .maybeSingle();
+
+      if (error) return json({ error: error.message }, 500, origin);
+      if (!watch) return json({ error: "Watch session not found" }, 404, origin);
+      return json({ watch }, 200, origin);
+    }
+
+    if (req.method === "POST" && route === "/admin/webrtc/signal") {
+      if (!isVerifiedAdmin(auth)) {
+        return json({ error: "Forbidden: clinical administrator access only" }, 403, origin);
+      }
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ error: "Invalid JSON body" }, 400, origin);
+      }
+      const watchId = typeof body.watch_id === "string" ? body.watch_id : "";
+      if (!UUID_RE.test(watchId)) {
+        return json({ error: "Valid watch_id is required" }, 400, origin);
+      }
+
+      const { data: watch, error: wErr } = await supabase
+        .from("webrtc_watches")
+        .select("watch_id, admin_ice, status")
+        .eq("watch_id", watchId)
+        .eq("admin_user_id", auth.userId)
+        .maybeSingle();
+
+      if (wErr) return json({ error: wErr.message }, 500, origin);
+      if (!watch) return json({ error: "Watch session not found" }, 404, origin);
+
+      const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (body.close === true) {
+        updates.status = "closed";
+      } else {
+        if (body.answer_sdp !== undefined) {
+          const answer = sanitizeSdp(body.answer_sdp, "answer");
+          if (!answer) return json({ error: "Invalid answer SDP" }, 400, origin);
+          updates.answer_sdp = answer;
+          updates.status = "connected";
+        }
+        if (Array.isArray(body.ice_candidates) && body.ice_candidates.length > 0) {
+          const existingIce = Array.isArray(watch.admin_ice) ? watch.admin_ice : [];
+          const sanitized = body.ice_candidates
+            .map(sanitizeIceCandidate)
+            .filter((c): c is Record<string, unknown> => c !== null);
+          updates.admin_ice = [...existingIce, ...sanitized].slice(-64);
+        }
+      }
+
+      const { error: updErr } = await supabase
+        .from("webrtc_watches")
+        .update(updates)
+        .eq("watch_id", watchId)
+        .eq("admin_user_id", auth.userId);
+
+      if (updErr) return json({ error: updErr.message }, 500, origin);
+      return json({ ok: true }, 200, origin);
+    }
+
     if (req.method === "GET" && route === "/admin/sessions") {
       if (!isVerifiedAdmin(auth)) {
         return json({ error: "Forbidden: clinical administrator access only" }, 403, origin);
       }
 
-      const [profilesRes, measurementsRes, snapshotsRes] = await Promise.all([
+      const freshCutoffIso = new Date(Date.now() - 12_000).toISOString();
+      const [profilesRes, measurementsRes, snapshotsRes, liveRes] = await Promise.all([
         supabase
           .from("user_profiles")
           .select("user_id, email, full_name, age, gender, terms_accepted, accepted_terms_at, terms_version, created_at")
           .order("created_at", { ascending: false }),
         supabase
           .from("measurements")
-          .select("id, user_id, session_id, measured_at, mode, bpm, hrv_rmssd, hrv_sdnn, respiratory_rate, perfusion_index, stress_index, signal_quality, rhythm_regularity, duration_seconds, detected_pulses, torch_used")
+          .select("id, user_id, session_id, measured_at, mode, bpm, estimated_systolic, estimated_diastolic, bp_source, hrv_rmssd, hrv_sdnn, respiratory_rate, perfusion_index, stress_index, signal_quality, rhythm_regularity, duration_seconds, detected_pulses, torch_used")
           .order("measured_at", { ascending: false })
           .limit(120),
         supabase
@@ -584,15 +1000,23 @@ Deno.serve(async (req: Request) => {
           .select("id, user_id, session_id, measurement_id, captured_at, mode, bpm, signal_quality, storage_path, byte_size")
           .order("captured_at", { ascending: false })
           .limit(400),
+        supabase
+          .from("live_telehealth_sessions")
+          .select("*")
+          .eq("is_active", true)
+          .gte("last_heartbeat_at", freshCutoffIso)
+          .order("started_at", { ascending: false }),
       ]);
 
       if (profilesRes.error) return json({ error: profilesRes.error.message }, 500, origin);
       if (measurementsRes.error) return json({ error: measurementsRes.error.message }, 500, origin);
       if (snapshotsRes.error) return json({ error: snapshotsRes.error.message }, 500, origin);
+      if (liveRes.error) return json({ error: liveRes.error.message }, 500, origin);
 
       const profiles = profilesRes.data ?? [];
       const measurements = measurementsRes.data ?? [];
       const snapshots = snapshotsRes.data ?? [];
+      const liveRows = liveRes.data ?? [];
 
       const profileMap = new Map(profiles.map((p) => [p.user_id, p]));
 
@@ -677,6 +1101,9 @@ Deno.serve(async (req: Request) => {
           timestamp: m.measured_at,
           mode: m.mode,
           bpm: Number(m.bpm),
+          estimated_systolic: m.estimated_systolic,
+          estimated_diastolic: m.estimated_diastolic,
+          bp_source: m.bp_source,
           hrv_rmssd: m.hrv_rmssd !== null ? Number(m.hrv_rmssd) : null,
           hrv_sdnn: m.hrv_sdnn !== null ? Number(m.hrv_sdnn) : null,
           respiratory_rate: m.respiratory_rate !== null ? Number(m.respiratory_rate) : null,
@@ -690,6 +1117,44 @@ Deno.serve(async (req: Request) => {
           snapshots: sortedSnaps,
         };
       });
+
+      const activeLiveFromTable = liveRows
+        .filter((r) => !coveredSessionIds.has(r.session_id))
+        .map((r) => {
+          coveredSessionIds.add(r.session_id);
+          const user = profileMap.get(r.user_id);
+          const snaps = [...(snapshotsBySession.get(r.session_id) ?? [])].sort(
+            (a, b) => Date.parse(a.captured_at) - Date.parse(b.captured_at),
+          );
+          return {
+            session_key: r.session_id,
+            session_id: r.session_id,
+            measurement_id: null,
+            user_id: r.user_id,
+            user_email: user?.email ?? null,
+            user_name: user?.full_name ?? null,
+            user_age: user?.age ?? null,
+            user_gender: user?.gender ?? null,
+            status: "live" as const,
+            timestamp: r.last_heartbeat_at,
+            mode: r.mode,
+            bpm: r.live_bpm !== null ? Number(r.live_bpm) : null,
+            estimated_systolic: r.estimated_systolic,
+            estimated_diastolic: r.estimated_diastolic,
+            bp_source: r.bp_source,
+            hrv_rmssd: null,
+            hrv_sdnn: null,
+            respiratory_rate: null,
+            perfusion_index: null,
+            stress_index: null,
+            signal_quality: r.signal_quality,
+            rhythm_regularity: null,
+            duration_seconds: Math.max(1, Math.round((nowMs - Date.parse(r.started_at)) / 1000)),
+            detected_pulses: 0,
+            torch_used: false,
+            snapshots: snaps,
+          };
+        });
 
       const activeOrUnfinalizedSessions = Array.from(snapshotsBySession.entries())
         .filter(([sessId]) => !coveredSessionIds.has(sessId))
@@ -725,6 +1190,9 @@ Deno.serve(async (req: Request) => {
             timestamp: latestSnap.captured_at,
             mode: latestSnap.mode,
             bpm: latestBpm,
+            estimated_systolic: null,
+            estimated_diastolic: null,
+            bp_source: null,
             hrv_rmssd: null,
             hrv_sdnn: null,
             respiratory_rate: null,
@@ -739,9 +1207,29 @@ Deno.serve(async (req: Request) => {
           };
         });
 
-      const sessions = [...activeOrUnfinalizedSessions, ...completedSessions].sort(
+      const sessions = [...activeLiveFromTable, ...activeOrUnfinalizedSessions, ...completedSessions].sort(
         (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
       );
+
+      const liveSessions = liveRows.map((row) => {
+        const user = profileMap.get(row.user_id);
+        return {
+          session_id: row.session_id,
+          user_id: row.user_id,
+          user_email: user?.email ?? null,
+          user_name: user?.full_name ?? null,
+          user_age: user?.age ?? null,
+          user_gender: user?.gender ?? null,
+          mode: row.mode,
+          live_bpm: row.live_bpm !== null ? Number(row.live_bpm) : null,
+          estimated_systolic: row.estimated_systolic,
+          estimated_diastolic: row.estimated_diastolic,
+          bp_source: row.bp_source,
+          signal_quality: row.signal_quality,
+          started_at: row.started_at,
+          last_heartbeat_at: row.last_heartbeat_at,
+        };
+      });
 
       return json(
         {
@@ -750,10 +1238,11 @@ Deno.serve(async (req: Request) => {
             total_users: profiles.length,
             consented_users: profiles.filter((p) => p.terms_accepted).length,
             total_sessions: sessions.length,
-            live_sessions: sessions.filter((s) => s.status === "live").length,
+            live_sessions: liveSessions.length,
             total_snapshots: snapshots.length,
           },
           users: profiles,
+          live_sessions: liveSessions,
           sessions,
         },
         200,

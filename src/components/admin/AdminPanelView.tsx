@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -11,23 +11,30 @@ import {
   Search,
   ShieldAlert,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import { useI18n } from '../../i18n/I18nContext';
+import { pulsoApi, type TokenGetter } from '../../lib/api/pulsoApi';
+import { joinLiveVitalsRoom, type LiveRoomHandle } from '../../lib/realtime/liveVitalsRoom';
+import { AdminWebRtcViewer } from '../../lib/realtime/webrtcManager';
 import type {
   AdminDashboardData,
   AdminSessionRecord,
   DiagnosticSnapshotRecord,
+  LiveTelehealthSession,
 } from '../../types/pulso';
 
 interface AdminPanelViewProps {
   loadSessions: () => Promise<AdminDashboardData>;
+  getToken?: TokenGetter;
   onBackToMonitor: () => void;
 }
 
-export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelViewProps) {
+export function AdminPanelView({ loadSessions, getToken, onBackToMonitor }: AdminPanelViewProps) {
   const { t } = useI18n();
   const [data, setData] = useState<AdminDashboardData | null>(null);
+  const [liveSessions, setLiveSessions] = useState<LiveTelehealthSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,12 +42,21 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
   const [lightboxSnap, setLightboxSnap] = useState<DiagnosticSnapshotRecord | null>(null);
 
+  const roomRef = useRef<LiveRoomHandle | null>(null);
+  const viewersRef = useRef<Map<string, AdminWebRtcViewer>>(new Map());
+  const getTokenRef = useRef(getToken);
+
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
+
   const fetchFeed = useCallback(
     async (silent = false) => {
       if (!silent) setRefreshing(true);
       try {
         const res = await loadSessions();
         setData(res);
+        setLiveSessions(res.live_sessions ?? []);
         setError(null);
         setSelectedSessionKey((prev) => {
           if (prev && res.sessions.some((s) => s.session_key === prev)) return prev;
@@ -57,15 +73,59 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
     [loadSessions],
   );
 
+  const fetchLiveOnly = useCallback(async () => {
+    const getter = getTokenRef.current;
+    if (!getter) return;
+    try {
+      const live = await pulsoApi.getAdminLiveSessions(getter);
+      setLiveSessions(live);
+    } catch {
+      // Fallback handled by 5s full feed refresh
+    }
+  }, []);
+
   useEffect(() => {
     void fetchFeed(false);
-    const intervalId = window.setInterval(() => {
+
+    const room = joinLiveVitalsRoom({
+      presenceKey: 'clinician-admin',
+      onPresenceSync: () => {
+        void fetchLiveOnly();
+      },
+      onBroadcast: (msg) => {
+        if (msg.type === 'telemetry-tick' || msg.type === 'session-ended') {
+          void fetchLiveOnly();
+        } else if (msg.type === 'webrtc-signal' && msg.watch_id) {
+          for (const viewer of viewersRef.current.values()) {
+            if (viewer.getWatchId() === msg.watch_id) {
+              void viewer.pullSignal();
+            }
+          }
+        }
+      },
+    });
+    roomRef.current = room;
+
+    const liveIntervalId = window.setInterval(() => {
+      if (!document.hidden) {
+        void fetchLiveOnly();
+      }
+    }, 2000);
+
+    const fullIntervalId = window.setInterval(() => {
       if (!document.hidden) {
         void fetchFeed(true);
       }
     }, 5000);
-    return () => window.clearInterval(intervalId);
-  }, [fetchFeed]);
+
+    return () => {
+      window.clearInterval(liveIntervalId);
+      window.clearInterval(fullIntervalId);
+      const r = roomRef.current;
+      roomRef.current = null;
+      void r?.close();
+    };
+  }, [fetchFeed, fetchLiveOnly]);
 
   useEffect(() => {
     if (!lightboxSnap) return;
@@ -75,6 +135,17 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightboxSnap]);
+
+  const filteredLiveSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return liveSessions;
+    return liveSessions.filter(
+      (s) =>
+        (s.user_email ?? '').toLowerCase().includes(q) ||
+        (s.user_name ?? '').toLowerCase().includes(q) ||
+        s.user_id.toLowerCase().includes(q),
+    );
+  }, [liveSessions, searchQuery]);
 
   const filteredSessions = useMemo(() => {
     const all = data?.sessions ?? [];
@@ -96,6 +167,14 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
       null
     );
   }, [filteredSessions, selectedSessionKey]);
+
+  const registerViewer = useCallback((sessionId: string, viewer: AdminWebRtcViewer | null) => {
+    if (viewer) {
+      viewersRef.current.set(sessionId, viewer);
+    } else {
+      viewersRef.current.delete(sessionId);
+    }
+  }, []);
 
   if (loading && !data) {
     return (
@@ -169,6 +248,45 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
         )}
       </section>
 
+      {/* Live Active Cameras WebRTC Grid */}
+      <section
+        data-testid="live-active-cameras-section"
+        className="rounded-2xl border border-red-200 bg-white p-5 shadow-sm sm:p-6"
+      >
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2.5">
+            <Video className="size-5 text-red-600" strokeWidth={1.75} aria-hidden="true" />
+            <h2 className="text-base font-semibold text-slate-900">
+              {t('adminLiveCamerasTitle')}
+            </h2>
+          </div>
+          <span className="rounded-full border border-red-200 bg-red-50 px-3 py-0.5 font-mono-telemetry text-xs font-semibold text-red-800 tabular-nums">
+            {filteredLiveSessions.length} {t('adminLiveBadge')}
+          </span>
+        </div>
+
+        {filteredLiveSessions.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 py-10 text-center">
+            <Video className="mx-auto size-8 text-slate-300" strokeWidth={1.5} aria-hidden="true" />
+            <p className="mt-2.5 text-sm font-medium text-slate-600">
+              {t('adminNoLiveCameras')}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {filteredLiveSessions.map((live) => (
+              <LiveVideoCard
+                key={live.session_id}
+                session={live}
+                getToken={getToken}
+                room={roomRef.current}
+                onRegisterViewer={registerViewer}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Summary Stats */}
       {data && (
         <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -186,10 +304,10 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
             icon={HeartPulse}
             label={t('adminStatSessions')}
             value={String(data.stats.total_sessions)}
-            highlight={data.stats.live_sessions > 0}
+            highlight={liveSessions.length > 0}
             badge={
-              data.stats.live_sessions > 0
-                ? `${data.stats.live_sessions} ${t('adminStatusLive')}`
+              liveSessions.length > 0
+                ? `${liveSessions.length} ${t('adminLiveBadge')}`
                 : undefined
             }
           />
@@ -258,9 +376,8 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
         </div>
       </section>
 
-      {/* Main Split: Sessions Table + Diagnostic Snapshot Gallery */}
+      {/* Historical Sessions Table & 10-second Snapshot Gallery */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Feed / Table */}
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 lg:col-span-7">
           {filteredSessions.length === 0 ? (
             <div className="py-12 text-center">
@@ -269,12 +386,12 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[580px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[600px] border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-[11px] font-semibold uppercase text-slate-500">
                     <th className="py-2.5 pr-3">Patient / User</th>
                     <th className="py-2.5 pr-3">Time & Status</th>
-                    <th className="py-2.5 pr-3">Heart Rate & Vitals</th>
+                    <th className="py-2.5 pr-3">Heart Rate & BP</th>
                     <th className="py-2.5 text-right">Snapshots</th>
                   </tr>
                 </thead>
@@ -327,18 +444,23 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
                         </td>
 
                         <td className="py-3 pr-3 align-top tabular-nums">
-                          <div className="flex items-baseline gap-1">
-                            <span className="font-mono-telemetry text-base font-semibold text-red-600">
-                              {session.bpm !== null ? session.bpm : '---'}
+                          <div className="flex items-baseline gap-2">
+                            <span>
+                              <strong className="font-mono-telemetry text-base font-semibold text-red-600">
+                                {session.bpm !== null ? session.bpm : '---'}
+                              </strong>{' '}
+                              <span className="text-[11px] text-slate-500">BPM</span>
                             </span>
-                            <span className="text-[11px] text-slate-500">BPM</span>
+                            {session.estimated_systolic && session.estimated_diastolic && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono-telemetry text-[11px] font-medium text-slate-800">
+                                {session.bp_source === 'self_reported' ? 'Cuff ' : 'Est. '}
+                                {session.estimated_systolic}/{session.estimated_diastolic}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 text-[11px] text-slate-500">
                             SQI {session.signal_quality}%
                             {session.hrv_rmssd !== null ? ` • HRV ${session.hrv_rmssd}ms` : ''}
-                            {session.respiratory_rate !== null
-                              ? ` • Resp ${session.respiratory_rate}`
-                              : ''}
                           </div>
                         </td>
 
@@ -398,8 +520,15 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
                   <span>
                     BPM: <strong className="text-red-700">{selectedSession.bpm ?? '---'}</strong>
                   </span>
+                  {selectedSession.estimated_systolic && selectedSession.estimated_diastolic && (
+                    <span>
+                      BP ({selectedSession.bp_source === 'self_reported' ? 'Cuff' : 'Est.'}):{' '}
+                      <strong>
+                        {selectedSession.estimated_systolic}/{selectedSession.estimated_diastolic} mmHg
+                      </strong>
+                    </span>
+                  )}
                   <span>SQI: {selectedSession.signal_quality}%</span>
-                  <span>{new Date(selectedSession.timestamp).toLocaleString()}</span>
                 </div>
               </div>
 
@@ -408,10 +537,7 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
                   No 10-second diagnostic frames captured for this session yet.
                 </div>
               ) : (
-                <div
-                  className="grid grid-cols-2 gap-3"
-                  data-testid="admin-snapshot-gallery"
-                >
+                <div className="grid grid-cols-2 gap-3" data-testid="admin-snapshot-gallery">
                   {selectedSession.snapshots.map((snap, idx) => (
                     <button
                       key={snap.id}
@@ -495,6 +621,137 @@ export function AdminPanelView({ loadSessions, onBackToMonitor }: AdminPanelView
         </div>
       )}
     </div>
+  );
+}
+
+function LiveVideoCard({
+  session,
+  getToken,
+  room,
+  onRegisterViewer,
+}: {
+  session: LiveTelehealthSession;
+  getToken?: TokenGetter;
+  room: LiveRoomHandle | null;
+  onRegisterViewer: (sessionId: string, viewer: AdminWebRtcViewer | null) => void;
+}) {
+  const { t } = useI18n();
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const viewerRef = useRef<AdminWebRtcViewer | null>(null);
+  const [streamStatus, setStreamStatus] = useState<'connecting' | 'connected' | 'ended'>('connecting');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+
+  useEffect(() => {
+    if (!getToken) return;
+
+    const viewer = new AdminWebRtcViewer({
+      sessionId: session.session_id,
+      getToken,
+      room,
+      onStream: (remoteStream) => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = remoteStream;
+          void videoRef.current.play().catch(() => {});
+        }
+      },
+      onStatus: setStreamStatus,
+    });
+    viewerRef.current = viewer;
+    onRegisterViewer(session.session_id, viewer);
+    void viewer.start();
+
+    return () => {
+      onRegisterViewer(session.session_id, null);
+      viewer.stop();
+      viewerRef.current = null;
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    };
+  }, [getToken, onRegisterViewer, reconnectNonce, room, session.session_id]);
+
+  return (
+    <article
+      data-testid={`live-camera-card-${session.session_id}`}
+      className="overflow-hidden rounded-2xl border border-red-200 bg-slate-50/50 shadow-xs"
+    >
+      <div className="relative aspect-[4/3] w-full bg-slate-950">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          data-testid="admin-live-video"
+          className="size-full object-cover"
+        />
+
+        {streamStatus !== 'connected' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/75 text-white">
+            <Video className="size-6 text-red-400" strokeWidth={1.75} aria-hidden="true" />
+            <span className="text-xs font-medium">{t('adminConnectingStream')}</span>
+            {streamStatus === 'ended' && (
+              <button
+                type="button"
+                onClick={() => setReconnectNonce((n) => n + 1)}
+                className="mt-1 rounded-lg bg-red-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+              >
+                {t('adminWatchLive')}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-white">
+            <span className="size-1.5 rounded-full bg-white" aria-hidden="true" />
+            <span>{t('adminLiveBadge')}</span>
+          </span>
+          <span className="rounded-full bg-slate-900/75 px-2 py-0.5 text-[10px] font-medium uppercase text-white">
+            {session.mode}
+          </span>
+        </div>
+
+        <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-end justify-between gap-2">
+          <div className="rounded-xl bg-slate-950/80 px-3 py-1.5 text-white backdrop-blur-xs">
+            <div className="flex items-baseline gap-1.5 tabular-nums">
+              <span className="font-mono-telemetry text-2xl font-semibold text-red-400">
+                {session.live_bpm !== null ? session.live_bpm.toFixed(0) : '---'}
+              </span>
+              <span className="text-[11px] text-slate-300">BPM</span>
+            </div>
+            {session.estimated_systolic && session.estimated_diastolic && (
+              <div className="font-mono-telemetry text-[11px] text-slate-200 tabular-nums">
+                {session.bp_source === 'self_reported' ? 'Cuff: ' : 'Est. '}
+                {session.estimated_systolic}/{session.estimated_diastolic} mmHg
+              </div>
+            )}
+          </div>
+
+          <span className="rounded-lg bg-slate-950/80 px-2 py-1 font-mono-telemetry text-[11px] text-slate-200 tabular-nums">
+            SQI {session.signal_quality}%
+          </span>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 bg-white px-3.5 py-2.5">
+        <div className="min-w-0">
+          <p className="truncate text-xs font-semibold text-slate-900">
+            {session.user_name ?? 'Patient'}
+          </p>
+          <p className="truncate text-[11px] text-slate-500">
+            {session.user_email ?? session.user_id}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setReconnectNonce((n) => n + 1)}
+          aria-label="Reconnect live video stream"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+        >
+          <RefreshCw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      </div>
+    </article>
   );
 }
 
