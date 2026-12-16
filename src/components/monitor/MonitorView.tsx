@@ -179,7 +179,7 @@ export function MonitorView({
     bpRef.current = activeBp;
   }, [activeBp]);
 
-  const stopLiveBroadcast = useCallback((notifyServer: boolean) => {
+  const stopLiveBroadcast = useCallback((notifyServer: boolean): Promise<void> => {
     if (heartbeatIntervalRef.current !== null) {
       window.clearInterval(heartbeatIntervalRef.current);
       heartbeatIntervalRef.current = null;
@@ -198,11 +198,12 @@ export function MonitorView({
       void room.close();
     }
     if (notifyServer && endingSid && getTokenRef.current) {
-      void pulsoApi.stopLiveSession(getTokenRef.current, endingSid);
+      return pulsoApi.stopLiveSession(getTokenRef.current, endingSid);
     }
+    return Promise.resolve();
   }, []);
 
-  const stopTimers = useCallback(() => {
+  const stopTimers = useCallback((): Promise<void> => {
     captureGenerationRef.current += 1;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
@@ -212,12 +213,12 @@ export function MonitorView({
       window.clearInterval(snapshotIntervalRef.current);
       snapshotIntervalRef.current = null;
     }
-    stopLiveBroadcast(true);
+    return stopLiveBroadcast(true);
   }, [stopLiveBroadcast]);
 
   const stopCameraAndFinalize = useCallback(
     async (reason: 'manual' | 'thermal_limit' | 'remote_claim' | 'unmount') => {
-      stopTimers();
+      const stopLivePromise = stopTimers();
       isMeasuringRef.current = false;
       cameraRef.current?.stop();
       torchCoordRef.current?.releaseTorchSession();
@@ -272,7 +273,7 @@ export function MonitorView({
 
         setSavingScan(true);
         try {
-          const saved = await onSaveMeasurement(payload);
+          const [saved] = await Promise.all([onSaveMeasurement(payload), stopLivePromise]);
           setCompletedScan(saved);
           setSaveNotice(
             reason === 'thermal_limit'
@@ -291,6 +292,8 @@ export function MonitorView({
         } finally {
           setSavingScan(false);
         }
+      } else {
+        await stopLivePromise;
       }
     },
     [mode, onSaveMeasurement, profile, stopTimers],
